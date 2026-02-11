@@ -1,0 +1,9 @@
+backbone: mobilenet_v3_small
+pretrained: true
+freeze_backbone: false
+freeze_layers_until: null
+head:
+  type: custom
+  hidden_dims: [256, 128]
+  dropout: 0.3
+  batch_norm: true

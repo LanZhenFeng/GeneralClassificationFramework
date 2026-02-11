@@ -1,0 +1,20 @@
+defaults:
+  - model: mobilenet_v3_large
+  - optimizer: adamw
+  - scheduler: cosine_annealing
+  - augmentation: standard
+  - trainer: default
+  - _self_
+
+project:
+  name: "experiment"
+  output_dir: "./outputs"
+  seed: 42
+
+dataset:
+  data_file: null  # path to CSV/JSONL with image paths + labels
+  image_root: null  # root directory for images
+  train_val_split: 0.85
+  num_classes: null  # auto-detected if null
+  task_type: "multiclass"  # binary|multiclass|multilabel
+  class_weights: "auto"  # auto|manual|null

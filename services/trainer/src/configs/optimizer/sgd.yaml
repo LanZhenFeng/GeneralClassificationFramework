@@ -1,0 +1,7 @@
+name: sgd
+lr: 0.01
+momentum: 0.9
+weight_decay: 0.0001
+discriminative_lr:
+  enabled: false
+  backbone_lr_factor: 0.1

@@ -1,0 +1,12 @@
+defaults:
+  - model: mobilenet_v3_large
+  - _self_
+
+model_checkpoint: null  # path to .pt file
+data_file: null
+image_root: null
+output_file: null  # path to save predictions
+batch_size: 64
+num_workers: 4
+device: "auto"  # auto|cuda|cpu
+task_type: "multiclass"

@@ -1,0 +1,87 @@
+# =============================================
+# GCF - General Classification Framework
+# =============================================
+
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+ENV/
+env/
+*.egg
+*.egg-info/
+dist/
+build/
+eggs/
+*.manifest
+*.spec
+pip-log.txt
+pip-delete-this-directory.txt
+.pytest_cache/
+.coverage
+htmlcov/
+*.cover
+
+# ---------- Node ----------
+node_modules/
+.npm
+.yarn-integrity
+.next/
+out/
+build/
+.nuxt/
+dist/
+*.tsbuildinfo
+
+# ---------- ML model weights ----------
+*.pt
+*.pth
+*.onnx
+*.bin
+*.safetensors
+*.pkl
+
+# ---------- FAISS / Embedding indexes ----------
+*.faiss
+*.index
+
+# ---------- Runtime data ----------
+# API data directory (uploaded images, experiments, training packages)
+services/api/data/
+# Trainer Hydra outputs
+services/trainer/outputs/
+# Generic data directory
+data/
+
+# ---------- Redis ----------
+dump.rdb
+
+# ---------- Environment / Secrets ----------
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# ---------- IDE ----------
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ---------- OS ----------
+.DS_Store
+Thumbs.db
+
+# ---------- Logs ----------
+*.log
+logs/
+
+# ---------- Misc ----------
+.cache/
+*.bak
+*.tmp
