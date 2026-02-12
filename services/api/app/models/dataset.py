@@ -102,3 +102,17 @@ class DatasetSnapshot(TimestampMixin, Base):
     # JSONL manifest path (the actual frozen snapshot of image→annotation mapping)
     manifest_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    # ── P0: 快照内容 JSON 冗余存储（不再仅依赖文件路径） ──
+    # [{image_id, label_id, label_name, annotation_version, split}, ...]
+    image_annotations: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON, nullable=True)
+
+    # ── P0: 训练/验证/测试集统计 ──
+    train_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    val_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    test_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    split_seed: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    # ── P0: 创建来源 ──
+    # "training" | "manual" | "al_iteration" | "export"
+    created_by: Mapped[str] = mapped_column(String(20), default="training", nullable=False)

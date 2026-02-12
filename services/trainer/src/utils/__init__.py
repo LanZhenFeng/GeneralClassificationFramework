@@ -1,6 +1,5 @@
 """Utility functions for GCF."""
 import random
-from typing import Union
 
 import numpy as np
 import torch
@@ -24,8 +23,3 @@ def get_device(device_str: str = "auto") -> torch.device:
             return torch.device("mps")
         return torch.device("cpu")
     return torch.device(device_str)
-
-
-def count_parameters(model: torch.nn.Module) -> int:
-    """Count trainable parameters."""
-    return sum(p.numel() for p in model.parameters() if p.requires_grad)

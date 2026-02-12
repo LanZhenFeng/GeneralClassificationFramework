@@ -45,6 +45,10 @@ class ALIterationResponse(BaseModel):
     train_dataset_id: UUID | None
     test_dataset_id: UUID | None
     model_id: UUID | None
+    # P1 新字段
+    experiment_id: UUID | None = None
+    train_snapshot_id: UUID | None = None
+    status: str | None = None
     metrics: dict | None
     action_taken: str | None
 
@@ -55,6 +59,7 @@ class ALIterationCreate(BaseModel):
     train_dataset_id: UUID | None = None
     test_dataset_id: UUID | None = None
     model_id: UUID | None = None
+    experiment_id: UUID | None = None
     metrics: dict | None = None
     action_taken: str | None = None
 
@@ -292,30 +297,9 @@ async def create_expansion_queues(
 
 
 # --- Queue Management ---
+# NOTE: list_queues is defined in annotations.py (registered first, single source of truth)
 
 from app.models.active_learning import AnnotationQueueItem
-
-
-@router.get("/projects/{project_id}/queues")
-async def list_queues(project_id: UUID, db: AsyncSession = Depends(get_db)):
-    """List all annotation queues for a project."""
-    result = await db.execute(
-        select(AnnotationQueue)
-        .where(AnnotationQueue.project_id == project_id)
-        .order_by(desc(AnnotationQueue.created_at))
-    )
-    queues = result.scalars().all()
-    return [
-        {
-            "id": str(q.id),
-            "name": q.name,
-            "queue_type": q.queue_type,
-            "total_items": q.total_items,
-            "completed_items": q.completed_items,
-            "status": q.status,
-        }
-        for q in queues
-    ]
 
 
 @router.get("/projects/{project_id}/queues/{queue_id}/items")

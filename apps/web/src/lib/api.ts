@@ -244,6 +244,10 @@ export interface AnnotationData {
   confidence: number | null;
   is_ignored: boolean;
   version: number;
+  // P1: 来源追踪
+  source: string; // manual | al_queue | batch | relabel | workbench
+  queue_item_id: string | null;
+  al_iteration_id: string | null;
   created_at: string;
 }
 
@@ -256,9 +260,12 @@ export const annotationsApi = {
     label_id?: string;
     label_values?: Record<string, number | boolean>;
     is_ignored?: boolean;
+    source?: string;
+    queue_item_id?: string;
   }) => api.post<AnnotationData>(`/projects/${projectId}/images/${imageId}/annotate`, {
     ...data,
     annotation_type: "manual",
+    source: data.source || "manual",
   }),
   batchAnnotate: (projectId: string, data: {
     image_ids: string[];
@@ -287,6 +294,13 @@ export interface ExperimentData {
   id: string;
   project_id: string;
   dataset_id: string | null;
+  // P0: 溯源字段
+  test_dataset_id: string | null;
+  train_snapshot_id: string | null;
+  test_snapshot_id: string | null;
+  split_seed: number | null;
+  full_config: Record<string, unknown> | null;
+
   name: string;
   hydra_config: Record<string, unknown> | null;
   status: string;
@@ -306,7 +320,16 @@ export interface ModelCheckpointData {
   is_registered: boolean;
   is_exported_onnx: boolean;
   onnx_path: string | null;
+  // P0: 模型可识别性
+  name: string | null;
+  description: string | null;
+  lifecycle_stage: string; // discovered | registered | champion | archived
+  file_checksum: string | null;
   created_at: string;
+  // 关联上下文（由后端 JOIN 填充）
+  experiment_name: string | null;
+  experiment_status: string | null;
+  dataset_name: string | null;
 }
 
 export interface TrainingConfig {
@@ -350,6 +373,10 @@ export const trainingApi = {
     return api.get<PaginatedImages>(`/projects/${projectId}/datasets/${datasetId}/images?${sp}`);
   },
 
+  // Snapshots (P0)
+  listSnapshots: (projectId: string, datasetId: string) =>
+    api.get<DatasetSnapshotData[]>(`/projects/${projectId}/datasets/${datasetId}/snapshots`),
+
   // Config
   generateConfig: (projectId: string, config: TrainingConfig) =>
     api.post<{ config: Record<string, unknown>; config_yaml: string }>(
@@ -371,10 +398,17 @@ export const trainingApi = {
   }) => api.patch<ExperimentData>(`/projects/${projectId}/experiments/${expId}`, data),
 
   // Models
-  listModels: (projectId: string) =>
-    api.get<ModelCheckpointData[]>(`/projects/${projectId}/models`),
+  listModels: (projectId: string, opts?: { checkpointType?: string; experimentId?: string }) => {
+    const params = new URLSearchParams();
+    if (opts?.checkpointType) params.set("checkpoint_type", opts.checkpointType);
+    if (opts?.experimentId) params.set("experiment_id", opts.experimentId);
+    const qs = params.toString();
+    return api.get<ModelCheckpointData[]>(`/projects/${projectId}/models${qs ? `?${qs}` : ""}`);
+  },
   discoverModels: (projectId: string, outputDir: string) =>
-    api.post(`/projects/${projectId}/models/discover?output_dir=${encodeURIComponent(outputDir)}`),
+    api.post(`/projects/${projectId}/models/discover`, { output_dir: outputDir }),
+  exportOnnx: (projectId: string, modelId: string) =>
+    api.post(`/projects/${projectId}/models/${modelId}/export-onnx`),
 
   // Training Execution
   startTraining: (projectId: string, data: {
@@ -394,10 +428,6 @@ export const trainingApi = {
   }) => api.post<{ task_id: string; status: string }>(
     `/projects/${projectId}/training/inference`, data
   ),
-  getTaskStatus: (projectId: string, taskId: string) =>
-    api.get<{ task_id: string; state: string; meta?: Record<string, unknown>; result?: Record<string, unknown>; error?: string }>(
-      `/projects/${projectId}/training/tasks/${taskId}/status`
-    ),
   cancelTask: (projectId: string, taskId: string) =>
     api.post(`/projects/${projectId}/training/tasks/${taskId}/cancel`),
 
@@ -423,6 +453,42 @@ export const trainingApi = {
   getExperimentsSummary: (projectId: string, limit?: number) =>
     api.get<ExperimentsSummaryData>(
       `/projects/${projectId}/experiments/summary${limit ? `?limit=${limit}` : ""}`
+    ),
+
+  // --- Evaluation Runs (persistent) ---
+  listEvaluations: (projectId: string, params?: {
+    experiment_id?: string;
+    checkpoint_id?: string;
+    status?: string;
+    dataset_type?: string;
+    checkpoint_type?: string;
+  }) => {
+    const sp = new URLSearchParams();
+    if (params?.experiment_id) sp.set("experiment_id", params.experiment_id);
+    if (params?.checkpoint_id) sp.set("checkpoint_id", params.checkpoint_id);
+    if (params?.status) sp.set("status", params.status);
+    if (params?.dataset_type) sp.set("dataset_type", params.dataset_type);
+    if (params?.checkpoint_type) sp.set("checkpoint_type", params.checkpoint_type);
+    const qs = sp.toString();
+    return api.get<EvaluationRunData[]>(
+      `/projects/${projectId}/evaluations${qs ? `?${qs}` : ""}`
+    );
+  },
+
+  createEvaluation: (projectId: string, body: {
+    checkpoint_id: string;
+    dataset_id: string;
+  }) =>
+    api.post<{ id: string; status: string; task_id: string; triggered_by: string }>(
+      `/projects/${projectId}/evaluations`, body
+    ),
+
+  deleteEvaluation: (projectId: string, evaluationId: string) =>
+    api.delete(`/projects/${projectId}/evaluations/${evaluationId}`),
+
+  retryEvaluation: (projectId: string, evaluationId: string) =>
+    api.post<{ id: string; status: string; task_id: string }>(
+      `/projects/${projectId}/evaluations/${evaluationId}/retry`, {}
     ),
 };
 
@@ -484,7 +550,51 @@ export interface EvalMetricsData {
   total_samples: number;
 }
 
+// --- Evaluation Run (persistent) ---
+export interface EvaluationRunData {
+  id: string;
+  project_id: string;
+  experiment_id: string;
+  checkpoint_id: string;
+  dataset_id: string;
+  dataset_type: "train" | "test" | string;
+  dataset_version: number | null;
+  dataset_snapshot_id: string | null;
+  dataset_snapshot_version_tag: string | null;
+  status: "pending" | "running" | "completed" | "failed";
+  error_message: string | null;
+  task_id: string | null;
+  metrics: EvalMetricsData | null;
+  triggered_by: "auto" | "manual";
+  experiment_name: string | null;
+  checkpoint_name: string | null;
+  checkpoint_type: string | null;
+  dataset_name: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
 // --- Experiment Summary Types ---
+// --- Dataset Snapshot Types ---
+export interface DatasetSnapshotData {
+  id: string;
+  dataset_id: string;
+  experiment_id: string | null;
+  version_tag: string;
+  al_iteration: number;
+  total_images: number;
+  labeled_images: number;
+  class_distribution: Record<string, number> | null;
+  manifest_path: string | null;
+  notes: string | null;
+  train_count: number;
+  val_count: number;
+  test_count: number;
+  split_seed: number | null;
+  created_by: string;
+  created_at: string | null;
+}
+
 export interface ExperimentSummaryItem {
   experiment_id: string;
   name: string;
@@ -511,6 +621,13 @@ export interface ExperimentSummaryItem {
     per_class: { label: string; precision: number; recall: number; f1: number }[];
   } | null;
   checkpoint_id: string | null;
+  // P0: 溯源信息
+  dataset_id: string | null;
+  dataset_name: string | null;
+  test_dataset_id: string | null;
+  test_dataset_name: string | null;
+  train_snapshot_id: string | null;
+  split_seed: number | null;
 }
 
 export interface ExperimentsSummaryData {
@@ -526,6 +643,9 @@ export interface QueueData {
   total_items: number;
   completed_items: number;
   status: string;
+  // P1: 队列溯源
+  model_id: string | null;
+  strategy: string | null;
 }
 
 export interface QueueItemData {
@@ -537,6 +657,20 @@ export interface QueueItemData {
   filename?: string;
 }
 
+export interface ALIterationData {
+  id: string;
+  session_id: string;
+  iteration_number: number;
+  train_dataset_id: string | null;
+  test_dataset_id: string | null;
+  model_id: string | null;
+  experiment_id: string | null;
+  train_snapshot_id: string | null;
+  status: string | null;
+  metrics: Record<string, unknown> | null;
+  action_taken: string | null;
+}
+
 export const alApi = {
   getStatus: (projectId: string) =>
     api.get<ALStatusData>(`/projects/${projectId}/al/status`),
@@ -546,6 +680,10 @@ export const alApi = {
     api.get(`/projects/${projectId}/active-learning/sessions`),
   createSession: (projectId: string, config?: Record<string, unknown>) =>
     api.post(`/projects/${projectId}/active-learning/sessions`, { config }),
+
+  // Iterations (P1)
+  listIterations: (projectId: string, sessionId: string) =>
+    api.get<ALIterationData[]>(`/projects/${projectId}/active-learning/sessions/${sessionId}/iterations`),
 
   // Queue generation (async — returns task_id for polling)
   createRefineQueues: (projectId: string, data: {
@@ -594,6 +732,189 @@ export interface DedupGroupDetail {
   status: string;
   members: { image_id: string; is_primary: boolean; filename: string; original_path: string | null }[];
 }
+
+// --- P2: Model Registry Types ---
+export interface RegisteredModelData {
+  id: string;
+  name: string;
+  description: string | null;
+  champion_version_id: string | null;
+  tags: Record<string, unknown> | null;
+  created_at: string | null;
+  versions: ModelVersionData[];
+}
+
+export interface ModelVersionData {
+  id: string;
+  version: number;
+  stage: string; // staging | production | archived
+  checkpoint_id: string;
+  metrics: Record<string, unknown> | null;
+  notes: string | null;
+  created_at: string | null;
+}
+
+// --- P2: Lineage DAG Types ---
+export interface LineageNode {
+  id: string;
+  type: "dataset" | "snapshot" | "experiment" | "checkpoint" | "registered_model";
+  label: string;
+  [key: string]: unknown;
+}
+
+export interface LineageEdge {
+  source: string;
+  target: string;
+  type: string;
+}
+
+export interface LineageDAG {
+  nodes: LineageNode[];
+  edges: LineageEdge[];
+}
+
+// --- P2: Snapshot Diff Types ---
+export interface SnapshotDiffData {
+  snapshot_a_id: string;
+  snapshot_b_id: string;
+  added: Record<string, unknown>[];
+  removed: Record<string, unknown>[];
+  relabeled: {
+    image_id: string;
+    old_label: string | null;
+    new_label: string | null;
+    old_version: number | null;
+    new_version: number | null;
+  }[];
+  unchanged: number;
+}
+
+// --- P2: Lineage, Registry & Snapshot APIs ---
+export const lineageApi = {
+  /** Get full project lineage DAG */
+  getLineage: (projectId: string) =>
+    api.get<LineageDAG>(`/projects/${projectId}/lineage`),
+
+  /** Compare two dataset snapshots */
+  diffSnapshots: (projectId: string, snapshotA: string, snapshotB: string) =>
+    api.get<SnapshotDiffData>(
+      `/projects/${projectId}/snapshots/diff?snapshot_a=${snapshotA}&snapshot_b=${snapshotB}`
+    ),
+
+  /** Create new dataset from a snapshot (rollback) */
+  rollbackToSnapshot: (projectId: string, snapshotId: string, data: {
+    name: string; dataset_type?: string;
+  }) => api.post<{
+    dataset_id: string; name: string; version: number;
+    parent_id: string; images_restored: number;
+    from_snapshot: string; from_snapshot_tag: string;
+  }>(`/projects/${projectId}/snapshots/${snapshotId}/rollback`, data),
+
+  /** List registered models */
+  listRegisteredModels: (projectId: string) =>
+    api.get<RegisteredModelData[]>(`/projects/${projectId}/registry`),
+
+  /** Register a checkpoint as a model version */
+  registerModelVersion: (projectId: string, data: {
+    name: string; description?: string; checkpoint_id: string; notes?: string;
+  }) => api.post<{
+    registered_model_id: string; model_name: string;
+    version_id: string; version: number; stage: string;
+  }>(`/projects/${projectId}/registry`, data),
+
+  /** Promote a model version */
+  promoteVersion: (projectId: string, modelId: string, versionId: string, data: {
+    stage: string;
+  }) => api.patch<{
+    version_id: string; old_stage: string; new_stage: string; is_champion: boolean;
+  }>(`/projects/${projectId}/registry/${modelId}/versions/${versionId}/promote`, data),
+};
+
+// --- P4: Config Templates Types ---
+export interface ConfigTemplateData {
+  id: string;
+  name: string;
+  description: string | null;
+  config: Record<string, unknown>;
+  source_experiment_id: string | null;
+  tags: Record<string, unknown> | null;
+  is_default: boolean;
+  created_at: string | null;
+}
+
+// --- P4: Dataset Health Types ---
+export interface DatasetHealthData {
+  dataset_id: string;
+  dataset_name: string;
+  dataset_type: string;
+  total_images: number;
+  labeled_count: number;
+  unlabeled_count: number;
+  ignored_count: number;
+  annotation_coverage: number;
+  class_distribution: Record<string, number>;
+  split_distribution: Record<string, number>;
+  imbalance_ratio: number;
+  min_class_count: number;
+  max_class_count: number;
+  quality_score: number;
+  issues: string[];
+}
+
+// --- P4: Ops APIs ---
+export const opsApi = {
+  // Config Templates
+  listTemplates: (projectId: string) =>
+    api.get<ConfigTemplateData[]>(`/projects/${projectId}/config-templates`),
+  createTemplate: (projectId: string, data: {
+    name: string; description?: string; config: Record<string, unknown>;
+    source_experiment_id?: string; tags?: Record<string, unknown>; is_default?: boolean;
+  }) => api.post<{ id: string; name: string; is_default: boolean }>(
+    `/projects/${projectId}/config-templates`, data
+  ),
+  createTemplateFromExperiment: (projectId: string, experimentId: string, name: string) =>
+    api.post<{ id: string; name: string; source_experiment: string }>(
+      `/projects/${projectId}/config-templates/from-experiment/${experimentId}?name=${encodeURIComponent(name)}`
+    ),
+  updateTemplate: (projectId: string, templateId: string, data: {
+    name?: string; description?: string; config?: Record<string, unknown>;
+    tags?: Record<string, unknown>; is_default?: boolean;
+  }) => api.patch<{ id: string; name: string; is_default: boolean }>(
+    `/projects/${projectId}/config-templates/${templateId}`, data
+  ),
+  deleteTemplate: (projectId: string, templateId: string) =>
+    api.delete(`/projects/${projectId}/config-templates/${templateId}`),
+
+  // Dataset Health
+  datasetHealth: (projectId: string, datasetId: string) =>
+    api.get<DatasetHealthData>(`/projects/${projectId}/datasets/${datasetId}/health`),
+
+  // Experiment Metadata
+  getExperimentMetadata: (projectId: string, experimentId: string) =>
+    api.get<{
+      experiment_id: string; name: string; status: string;
+      tags: Record<string, unknown> | null; notes: string | null;
+      hydra_config: Record<string, unknown> | null;
+      full_config: Record<string, unknown> | null;
+      metrics: Record<string, unknown> | null;
+      train_dataset: { id: string; name: string } | null;
+      test_dataset: { id: string; name: string } | null;
+      train_snapshot_id: string | null; split_seed: number | null;
+      created_at: string | null; completed_at: string | null;
+    }>(`/projects/${projectId}/experiments/${experimentId}/metadata`),
+  updateExperimentMetadata: (projectId: string, experimentId: string, data: {
+    tags?: Record<string, unknown>; notes?: string;
+  }) => api.patch<{
+    experiment_id: string; tags: Record<string, unknown> | null; notes: string | null;
+  }>(`/projects/${projectId}/experiments/${experimentId}/metadata`, data),
+
+  // ONNX Manifest Export
+  exportOnnxManifest: (projectId: string, modelId: string) =>
+    api.post<{
+      onnx_path: string; manifest_path: string;
+      onnx_checksum: string; class_names: string[]; num_classes: number;
+    }>(`/projects/${projectId}/models/${modelId}/export-onnx-manifest`),
+};
 
 export const dedupApi = {
   // Status

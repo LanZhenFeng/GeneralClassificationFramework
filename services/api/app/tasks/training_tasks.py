@@ -37,10 +37,12 @@ def _export_jsonl_manifest(
     test_dataset_id: str | None,
     val_ratio: float = 0.15,
     output_dir: str = "",
-) -> tuple[str, str]:
+    split_seed: int = 42,
+) -> tuple[str, str, list[dict]]:
     """Export JSONL manifest + label_map.json for training.
 
-    Returns (manifest_path, label_map_path).
+    Returns (manifest_path, label_map_path, snapshot_records).
+    snapshot_records is a list of dicts for DB-level snapshot storage.
     """
     from app.models.image import Image
     from app.models.dataset import Dataset, DatasetImage
@@ -73,8 +75,9 @@ def _export_jsonl_manifest(
         ).all()
     ]
 
-    # Split train into train/val
-    random.shuffle(train_image_ids)
+    # ── P0: 使用固定随机种子，确保可复现 ──
+    rng = random.Random(split_seed)
+    rng.shuffle(train_image_ids)
     val_count = max(1, int(len(train_image_ids) * val_ratio))
     val_ids = set(str(uid) for uid in train_image_ids[:val_count])
     train_ids = set(str(uid) for uid in train_image_ids[val_count:])
@@ -91,8 +94,10 @@ def _export_jsonl_manifest(
 
     all_ids = train_ids | val_ids | test_ids
 
-    # Get images + annotations
+    # Get images + annotations, collect both file records and DB snapshot records
     manifest_path = os.path.join(output_dir, "manifest.jsonl")
+    snapshot_records: list[dict] = []  # P0: for DB-level snapshot storage
+
     with open(manifest_path, "w") as f:
         for img_id_str in all_ids:
             img = session.get(Image, UUID(img_id_str))
@@ -142,7 +147,16 @@ def _export_jsonl_manifest(
 
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-    return manifest_path, label_map_path
+            # ── P0: 收集快照记录（用 image_id 为核心引用） ──
+            snapshot_records.append({
+                "image_id": img_id_str,
+                "label_id": str(ann.label_id) if ann.label_id else None,
+                "label_name": label_name,
+                "annotation_version": ann.version,
+                "split": split,
+            })
+
+    return manifest_path, label_map_path, snapshot_records
 
 
 def _create_dataset_snapshot(
@@ -150,10 +164,16 @@ def _create_dataset_snapshot(
     train_dataset_id: str,
     experiment_id: str,
     manifest_path: str,
-):
+    snapshot_records: list[dict] | None = None,
+    split_seed: int | None = None,
+    created_by: str = "training",
+) -> str | None:
     """Create an immutable snapshot of the training dataset for reproducibility.
 
-    Records: image count, labeled count, class distribution, manifest path.
+    Records: image count, labeled count, class distribution, manifest path,
+    AND the full image_annotations JSON for DB-level reproducibility.
+
+    Returns the snapshot ID (str) or None on failure.
     """
     from uuid import uuid4
     from sqlalchemy import select as sa_select, func as sa_func
@@ -165,7 +185,7 @@ def _create_dataset_snapshot(
         dataset = session.get(Dataset, UUID(train_dataset_id))
         if not dataset:
             logger.warning("Cannot create snapshot: dataset %s not found", train_dataset_id)
-            return
+            return None
 
         # Count images and labeled images
         img_ids = [
@@ -186,7 +206,6 @@ def _create_dataset_snapshot(
             ).scalars().first()
             if ann and ann.label_id:
                 labeled_count += 1
-                # Get label name for distribution
                 from app.models.project import Label
                 label = session.get(Label, ann.label_id)
                 lname = label.name if label else str(ann.label_id)
@@ -212,8 +231,21 @@ def _create_dataset_snapshot(
         except Exception:
             pass
 
+        # ── P0: 计算 train/val/test 统计 ──
+        train_count = val_count = test_count = 0
+        if snapshot_records:
+            for rec in snapshot_records:
+                s = rec.get("split", "")
+                if s == "train":
+                    train_count += 1
+                elif s == "val":
+                    val_count += 1
+                elif s == "test":
+                    test_count += 1
+
+        snapshot_id = uuid4()
         snapshot = DatasetSnapshot(
-            id=uuid4(),
+            id=snapshot_id,
             dataset_id=UUID(train_dataset_id),
             experiment_id=UUID(experiment_id),
             version_tag=f"v{version_num}",
@@ -223,16 +255,103 @@ def _create_dataset_snapshot(
             class_distribution=class_counts if class_counts else None,
             manifest_path=manifest_path,
             notes=f"Auto-snapshot before experiment {experiment_id[:8]}",
+            # ── P0 新字段 ──
+            image_annotations=snapshot_records,
+            train_count=train_count,
+            val_count=val_count,
+            test_count=test_count,
+            split_seed=split_seed,
+            created_by=created_by,
         )
         session.add(snapshot)
         session.commit()
 
         logger.info(
-            "Dataset snapshot created: %s (v%d, %d images, %d labeled)",
+            "Dataset snapshot created: %s (v%d, %d images, %d labeled, "
+            "train=%d, val=%d, test=%d, seed=%s)",
             train_dataset_id, version_num, total_images, labeled_count,
+            train_count, val_count, test_count, split_seed,
         )
+        return str(snapshot_id)
     except Exception as e:
         logger.warning("Failed to create dataset snapshot: %s", e)
+        session.rollback()
+        return None
+
+
+def _auto_create_al_iteration(
+    session,
+    project_id: str,
+    experiment_id: str | None = None,
+    train_dataset_id: str | None = None,
+    test_dataset_id: str | None = None,
+    train_snapshot_id: str | None = None,
+    best_checkpoint_id: str | None = None,
+    metrics: dict | None = None,
+    status: str = "training_completed",
+):
+    """P1: Auto-create an ALIteration record when training/inference completes.
+
+    Finds the active AL session for this project (if any), and appends
+    a new iteration. If no AL session exists, silently skip.
+    """
+    from uuid import uuid4
+    from sqlalchemy import select as sa_select
+    from app.models.active_learning import ALSession, ALIteration
+    from app.models.experiment import ModelCheckpoint
+
+    try:
+        # Find the active AL session for this project
+        al_session = session.execute(
+            sa_select(ALSession)
+            .where(
+                ALSession.project_id == UUID(project_id),
+                ALSession.status.in_(["initialized", "in_progress"]),
+            )
+            .order_by(ALSession.created_at.desc())
+        ).scalars().first()
+
+        if not al_session:
+            logger.debug("No active AL session for project %s, skipping iteration creation", project_id)
+            return
+
+        next_num = al_session.current_iteration + 1
+
+        # Find the best checkpoint model_id
+        model_id = None
+        if best_checkpoint_id and experiment_id:
+            best_ckpt = session.execute(
+                sa_select(ModelCheckpoint)
+                .where(
+                    ModelCheckpoint.experiment_id == UUID(experiment_id),
+                    ModelCheckpoint.checkpoint_type == "best",
+                )
+            ).scalars().first()
+            if best_ckpt:
+                model_id = best_ckpt.id
+
+        iteration = ALIteration(
+            id=uuid4(),
+            session_id=al_session.id,
+            iteration_number=next_num,
+            train_dataset_id=UUID(train_dataset_id) if train_dataset_id else None,
+            test_dataset_id=UUID(test_dataset_id) if test_dataset_id else None,
+            model_id=model_id,
+            experiment_id=UUID(experiment_id) if experiment_id else None,
+            train_snapshot_id=UUID(train_snapshot_id) if train_snapshot_id else None,
+            status=status,
+            metrics=metrics,
+        )
+        session.add(iteration)
+        al_session.current_iteration = next_num
+        session.commit()
+
+        logger.info(
+            "ALIteration #%d created for session %s (status=%s, experiment=%s)",
+            next_num, al_session.id, status, experiment_id,
+        )
+    except Exception as e:
+        logger.warning("Failed to auto-create AL iteration: %s", e)
         session.rollback()
 
 
@@ -271,14 +390,28 @@ def run_training(
         output_dir = os.path.abspath(os.path.join(settings.DATA_DIR, project_id, "experiments", experiment_id))
         os.makedirs(output_dir, exist_ok=True)
 
-        manifest_path, label_map_path = _export_jsonl_manifest(
+        # ── P0: 使用固定随机种子 ──
+        split_seed = config.get("project", {}).get("seed", 42)
+
+        manifest_path, label_map_path, snapshot_records = _export_jsonl_manifest(
             session, project_id, train_dataset_id, test_dataset_id, val_ratio, output_dir,
+            split_seed=split_seed,
         )
 
-        # ── Create dataset snapshot (version management) ──
-        _create_dataset_snapshot(
+        # ── P0: 创建数据集快照（双写: manifest 文件 + DB JSON 列） ──
+        train_snapshot_id = _create_dataset_snapshot(
             session, train_dataset_id, experiment_id, manifest_path,
+            snapshot_records=snapshot_records,
+            split_seed=split_seed,
+            created_by="training",
         )
+
+        # ── P0: 回写溯源字段到 experiment ──
+        exp.test_dataset_id = UUID(test_dataset_id) if test_dataset_id else None
+        exp.split_seed = split_seed
+        if train_snapshot_id:
+            exp.train_snapshot_id = UUID(train_snapshot_id)
+        session.commit()
 
         # Build complete Hydra config by merging user-provided config with defaults
         import yaml
@@ -446,42 +579,142 @@ def run_training(
             with open(metrics_path) as f:
                 exp.metrics = json.load(f)
 
-        # Auto-register discovered checkpoints
+        # ── P0: 保存完整配置到实验 ──
+        exp.full_config = full_config
+
+        # Auto-discover checkpoints (discovered → user registers via registry)
         from app.models.experiment import ModelCheckpoint
         from uuid import uuid4 as _uuid4
         from pathlib import Path as _Path
+        import hashlib
 
         ckpt_dir = _Path(exp.output_dir)
-        registered_ckpts = []
+        discovered_ckpts = []
+        best_ckpt_id = None  # track best checkpoint UUID for AL iteration
         if ckpt_dir.exists():
             for ext in ("*.pt", "*.pth"):
                 for ckpt_path in ckpt_dir.rglob(ext):
-                    name = ckpt_path.stem.lower()
-                    if "best" in name:
+                    stem = ckpt_path.stem.lower()
+                    if "best" in stem:
                         ckpt_type = "best"
-                    elif "last" in name:
+                    elif "last" in stem:
                         ckpt_type = "last"
                     else:
-                        ckpt_type = f"epoch_{name}"
+                        ckpt_type = f"epoch_{stem}"
 
+                    # 计算文件校验和
+                    file_checksum = None
+                    try:
+                        sha256 = hashlib.sha256()
+                        with open(ckpt_path, "rb") as cf:
+                            for chunk in iter(lambda: cf.read(8192), b""):
+                                sha256.update(chunk)
+                        file_checksum = sha256.hexdigest()
+                    except Exception:
+                        pass
+
+                    # 为 best 检查点提取指标
+                    ckpt_metrics = None
+                    if ckpt_type == "best" and exp.metrics:
+                        best_epoch = exp.metrics.get("best_epoch", {})
+                        if best_epoch:
+                            ckpt_metrics = {
+                                "val_accuracy": best_epoch.get("val_accuracy"),
+                                "val_f1": best_epoch.get("val_f1"),
+                                "val_loss": best_epoch.get("val_loss"),
+                            }
+
+                    # 可读名称
+                    backbone = full_config.get("model", {}).get("backbone", "unknown")
+                    ckpt_name = f"{exp.name}/{ckpt_type} ({backbone})"
+
+                    ckpt_id = _uuid4()
                     ckpt = ModelCheckpoint(
-                        id=_uuid4(),
+                        id=ckpt_id,
                         experiment_id=exp.id,
                         checkpoint_type=ckpt_type,
                         file_path=str(ckpt_path),
-                        is_registered=True,
+                        # ── 修复: 发现≠注册，默认 discovered ──
+                        is_registered=False,
+                        name=ckpt_name,
+                        metrics=ckpt_metrics,
+                        lifecycle_stage="discovered",
+                        file_checksum=file_checksum,
                     )
                     session.add(ckpt)
-                    registered_ckpts.append({"path": str(ckpt_path), "type": ckpt_type})
-                    logger.info("Registered checkpoint: %s (%s)", ckpt_path.name, ckpt_type)
+                    discovered_ckpts.append({
+                        "id": str(ckpt_id),
+                        "path": str(ckpt_path),
+                        "type": ckpt_type,
+                        "name": ckpt_name,
+                    })
+                    if ckpt_type == "best":
+                        best_ckpt_id = ckpt_id
+                    logger.info("Discovered checkpoint: %s (%s)", ckpt_path.name, ckpt_type)
 
         session.commit()
+
+        # ── P1: 自动创建 ALIteration 记录 ──
+        _auto_create_al_iteration(
+            session,
+            project_id=project_id,
+            experiment_id=experiment_id,
+            train_dataset_id=train_dataset_id,
+            test_dataset_id=test_dataset_id,
+            train_snapshot_id=train_snapshot_id,
+            # ── 修复: 传 UUID 而非文件路径 ──
+            best_checkpoint_id=str(best_ckpt_id) if best_ckpt_id else None,
+            metrics=exp.metrics,
+            status="training_completed",
+        )
+
+        # ── 自动评估：best checkpoint on 测试集 + 训练集 ──
+        auto_eval_ids = []
+        if best_ckpt_id:
+            from app.models.experiment import EvaluationRun
+            from app.models.dataset import Dataset as DatasetModel
+
+            # 预查询 dataset version 和对应 snapshot
+            # train_snapshot_id 在上面已经生成；test 暂无快照
+            _snapshot_map = {
+                train_dataset_id: UUID(train_snapshot_id) if train_snapshot_id else None,
+            }
+            for ds_id, ds_type in [(test_dataset_id, "test"), (train_dataset_id, "train")]:
+                if ds_id:
+                    ds_obj = session.get(DatasetModel, UUID(ds_id))
+                    ds_version = ds_obj.version if ds_obj else None
+                    snap_id = _snapshot_map.get(ds_id)
+                    eval_run = EvaluationRun(
+                        id=_uuid4(),
+                        project_id=UUID(project_id),
+                        experiment_id=UUID(experiment_id),
+                        checkpoint_id=best_ckpt_id,
+                        dataset_id=UUID(ds_id),
+                        dataset_type=ds_type,
+                        dataset_version=ds_version,
+                        dataset_snapshot_id=snap_id,
+                        status="pending",
+                        triggered_by="auto",
+                    )
+                    session.add(eval_run)
+                    session.flush()
+                    auto_eval_ids.append(str(eval_run.id))
+                    # Dispatch async eval task
+                    run_auto_eval.delay(
+                        project_id, str(best_ckpt_id), ds_id, str(eval_run.id),
+                    )
+                    logger.info(
+                        "Auto-dispatched eval: checkpoint=%s dataset=%s(%s) v%s snap=%s",
+                        best_ckpt_id, ds_id, ds_type, ds_version, snap_id,
+                    )
+            session.commit()
 
         return {
             "status": "completed",
             "output_dir": exp.output_dir,
             "metrics": exp.metrics,
-            "checkpoints": registered_ckpts,
+            "checkpoints": discovered_ckpts,
+            "auto_eval_ids": auto_eval_ids,
         }
 
     except Exception as e:
@@ -535,12 +768,14 @@ def run_inference(
             raise ValueError(f"Model checkpoint {model_id} not found")
 
         experiment = session.get(Experiment, checkpoint.experiment_id)
-        hydra_config = experiment.hydra_config if experiment else {}
+        # 修复: 优先使用 full_config（训练后合并的完整配置），回退到 hydra_config
+        config = (experiment.full_config if experiment else None) or \
+                 (experiment.hydra_config if experiment else None) or {}
 
         # Determine model params from experiment config
-        backbone = hydra_config.get("model", {}).get("backbone", "mobilenet_v3_large")
-        task_type = hydra_config.get("dataset", {}).get("task_type", "multiclass")
-        head_config = hydra_config.get("model", {}).get("head", None)
+        backbone = config.get("model", {}).get("backbone", "mobilenet_v3_large")
+        task_type = config.get("dataset", {}).get("task_type", "multiclass")
+        head_config = config.get("model", {}).get("head", None)
 
         # Get labels
         labels = session.execute(
@@ -548,7 +783,7 @@ def run_inference(
             .where(Label.project_id == UUID(project_id), Label.is_active == True)
             .order_by(Label.sort_order)
         ).scalars().all()
-        num_classes = len(labels) if labels else hydra_config.get("dataset", {}).get("num_classes", 2)
+        num_classes = len(labels) if labels else config.get("dataset", {}).get("num_classes", 2)
         idx_to_label = {i: l for i, l in enumerate(labels)}
 
         # Load model
@@ -703,6 +938,373 @@ def run_inference(
 
     except Exception as e:
         logger.exception("Inference task failed")
+        raise
+    finally:
+        session.close()
+
+
+# ============================================================
+# Internal helpers for reusable inference + eval logic
+# ============================================================
+
+
+def _run_inference_sync(
+    session,
+    project_id: str,
+    model_id: str,
+    dataset_id: str,
+    progress_callback=None,
+) -> dict:
+    """Run inference on a dataset synchronously (for use inside Celery tasks).
+
+    Returns {"predicted": int, "total": int}.
+    Writes Prediction rows to DB via the provided session.
+    Caller is responsible for commit.
+    """
+    import torch
+    import numpy as np
+    from PIL import Image as PILImage
+    from torchvision import transforms
+    from app.models.experiment import ModelCheckpoint, Experiment
+    from app.models.image import Image
+    from app.models.dataset import DatasetImage
+    from app.models.prediction import Prediction
+    from app.models.project import Label
+    from sqlalchemy import select, delete
+
+    checkpoint = session.get(ModelCheckpoint, UUID(model_id))
+    if not checkpoint:
+        raise ValueError(f"Model checkpoint {model_id} not found")
+
+    experiment = session.get(Experiment, checkpoint.experiment_id)
+    config = (experiment.full_config if experiment else None) or \
+             (experiment.hydra_config if experiment else None) or {}
+
+    backbone = config.get("model", {}).get("backbone", "mobilenet_v3_large")
+    task_type = config.get("dataset", {}).get("task_type", "multiclass")
+    head_config = config.get("model", {}).get("head", None)
+
+    labels = session.execute(
+        select(Label)
+        .where(Label.project_id == UUID(project_id), Label.is_active == True)
+        .order_by(Label.sort_order)
+    ).scalars().all()
+    num_classes = len(labels) if labels else config.get("dataset", {}).get("num_classes", 2)
+    idx_to_label = {i: l for i, l in enumerate(labels)}
+
+    trainer_dir = str(TRAINER_DIR)
+    if trainer_dir not in sys.path:
+        sys.path.insert(0, trainer_dir)
+
+    from src.models.classifier import ClassificationModel
+
+    device = torch.device("cpu")
+    model = ClassificationModel(
+        backbone=backbone,
+        num_classes=num_classes,
+        pretrained=False,
+        task_type=task_type,
+        head_config=head_config,
+    )
+
+    state_dict = torch.load(checkpoint.file_path, map_location=device, weights_only=False)
+    if "model_state_dict" in state_dict:
+        state_dict = state_dict["model_state_dict"]
+    model.load_state_dict(state_dict)
+    model.to(device)
+    model.eval()
+
+    image_ids = [
+        r[0] for r in session.execute(
+            select(DatasetImage.image_id)
+            .where(DatasetImage.dataset_id == UUID(dataset_id))
+        ).all()
+    ]
+
+    if not image_ids:
+        return {"predicted": 0, "total": 0}
+
+    total_images = len(image_ids)
+
+    val_transforms = transforms.Compose([
+        transforms.Resize(256),
+        transforms.CenterCrop(224),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+    ])
+
+    # Clear old predictions for this model on these images
+    session.execute(
+        delete(Prediction).where(
+            Prediction.model_id == UUID(model_id),
+            Prediction.image_id.in_(image_ids),
+        )
+    )
+    session.flush()
+
+    predicted_count = 0
+    with torch.no_grad():
+        for i, img_id in enumerate(image_ids):
+            img_record = session.get(Image, img_id)
+            if not img_record or not img_record.original_path:
+                continue
+
+            try:
+                pil_img = PILImage.open(img_record.original_path).convert("RGB")
+                tensor = val_transforms(pil_img).unsqueeze(0).to(device)
+                logits = model(tensor)
+
+                if task_type in ("binary", "multilabel"):
+                    probs = torch.sigmoid(logits)
+                else:
+                    probs = torch.softmax(logits, dim=1)
+
+                prob_values = probs.squeeze().cpu().numpy().tolist()
+                if isinstance(prob_values, float):
+                    prob_values = [prob_values, 1 - prob_values]
+
+                pred_label_idx = int(np.argmax(prob_values))
+                confidence = float(max(prob_values))
+
+                entropy = -sum(p * math.log(p + 1e-10) for p in prob_values)
+                sorted_probs = sorted(prob_values, reverse=True)
+                margin_score = sorted_probs[0] - sorted_probs[1] if len(sorted_probs) > 1 else 1.0
+                least_conf = 1.0 - sorted_probs[0] if sorted_probs else 1.0
+
+                label_obj = idx_to_label.get(pred_label_idx)
+
+                db_pred = Prediction(
+                    model_id=UUID(model_id),
+                    image_id=img_id,
+                    predicted_label=label_obj.name if label_obj else str(pred_label_idx),
+                    predicted_label_id=label_obj.id if label_obj else None,
+                    confidence=confidence,
+                    probabilities={str(k): round(float(v), 6) for k, v in enumerate(prob_values)},
+                    uncertainty_entropy=round(entropy, 6),
+                    uncertainty_margin=round(margin_score, 6),
+                    uncertainty_least_conf=round(least_conf, 6),
+                )
+                session.add(db_pred)
+                predicted_count += 1
+
+            except Exception as img_err:
+                logger.warning("_run_inference_sync: Failed image %s: %s", img_id, img_err)
+                continue
+
+            if progress_callback and ((i + 1) % 10 == 0 or i == total_images - 1):
+                progress_callback(stage="inference", current=i + 1, total=total_images)
+
+            if (i + 1) % 100 == 0:
+                session.flush()
+
+    session.flush()
+    return {"predicted": predicted_count, "total": total_images}
+
+
+def _compute_eval_metrics_sync(
+    session,
+    project_id: str,
+    model_id: str,
+    dataset_id: str,
+) -> dict:
+    """Compute classification metrics synchronously.
+
+    Requires Prediction rows to already exist for the given model+dataset.
+    Returns dict with accuracy, precision_macro, recall_macro, f1_macro,
+    per_class, confusion_matrix, total_samples.
+    """
+    from app.models.prediction import Prediction
+    from app.models.dataset import DatasetImage
+    from app.models.annotation import Annotation
+    from app.models.project import Label
+    from sqlalchemy import select
+
+    ds_image_ids = [
+        r[0] for r in session.execute(
+            select(DatasetImage.image_id).where(DatasetImage.dataset_id == UUID(dataset_id))
+        ).all()
+    ]
+
+    if not ds_image_ids:
+        return {"error": "Dataset has no images", "total_samples": 0}
+
+    preds = session.execute(
+        select(Prediction).where(
+            Prediction.model_id == UUID(model_id),
+            Prediction.image_id.in_(ds_image_ids),
+        )
+    ).scalars().all()
+    pred_map = {p.image_id: p for p in preds}
+
+    if not preds:
+        return {"error": "No predictions found", "total_samples": 0}
+
+    # Ground truth
+    gt_map = {}
+    for img_id in ds_image_ids:
+        ann = session.execute(
+            select(Annotation)
+            .where(Annotation.image_id == img_id, Annotation.is_ignored == False)
+            .order_by(Annotation.version.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if ann and ann.label_id:
+            gt_map[img_id] = ann.label_id
+
+    labels = session.execute(
+        select(Label)
+        .where(Label.project_id == UUID(project_id), Label.is_active == True)
+        .order_by(Label.sort_order)
+    ).scalars().all()
+    label_id_to_name = {l.id: l.name for l in labels}
+    label_names = [l.name for l in labels]
+
+    y_true, y_pred = [], []
+    for img_id in ds_image_ids:
+        pred = pred_map.get(img_id)
+        gt_label_id = gt_map.get(img_id)
+        if pred and gt_label_id:
+            y_true.append(label_id_to_name.get(gt_label_id, "unknown"))
+            y_pred.append(pred.predicted_label or "unknown")
+
+    if not y_true:
+        return {"error": "No matching prediction-annotation pairs", "total_samples": 0}
+
+    total_samples = len(y_true)
+    label_to_idx = {name: i for i, name in enumerate(label_names)}
+    n = len(label_names)
+    cm = [[0] * n for _ in range(n)]
+
+    for t, p in zip(y_true, y_pred):
+        ti, pi = label_to_idx.get(t), label_to_idx.get(p)
+        if ti is not None and pi is not None:
+            cm[ti][pi] += 1
+
+    total_correct = sum(cm[i][i] for i in range(n))
+    accuracy = total_correct / total_samples if total_samples else 0
+
+    per_class = []
+    for i, lname in enumerate(label_names):
+        tp = cm[i][i]
+        fp = sum(cm[j][i] for j in range(n)) - tp
+        fn = sum(cm[i][j] for j in range(n)) - tp
+        support = sum(cm[i][j] for j in range(n))
+        prec = tp / (tp + fp) if (tp + fp) > 0 else 0
+        rec = tp / (tp + fn) if (tp + fn) > 0 else 0
+        f1 = 2 * prec * rec / (prec + rec) if (prec + rec) > 0 else 0
+        per_class.append({
+            "label": lname, "precision": round(prec, 4),
+            "recall": round(rec, 4), "f1": round(f1, 4), "support": support,
+        })
+
+    valid = [c for c in per_class if c["support"] > 0]
+    nv = len(valid) or 1
+
+    return {
+        "accuracy": round(accuracy, 4),
+        "precision_macro": round(sum(c["precision"] for c in valid) / nv, 4),
+        "recall_macro": round(sum(c["recall"] for c in valid) / nv, 4),
+        "f1_macro": round(sum(c["f1"] for c in valid) / nv, 4),
+        "per_class": per_class,
+        "confusion_matrix": {"labels": label_names, "matrix": cm},
+        "total_samples": total_samples,
+    }
+
+
+# ============================================================
+# Auto-eval Celery task (inference + metrics in one shot)
+# ============================================================
+
+
+@celery_app.task(bind=True, name="gcf.auto_eval")
+def run_auto_eval(
+    self,
+    project_id: str,
+    checkpoint_id: str,
+    dataset_id: str,
+    evaluation_run_id: str,
+):
+    """Run inference on a dataset then compute evaluation metrics.
+
+    Updates the EvaluationRun record through its lifecycle:
+    pending → running → completed/failed.
+    """
+    from app.models.experiment import EvaluationRun
+
+    session = _get_sync_session()
+
+    try:
+        eval_run = session.get(EvaluationRun, UUID(evaluation_run_id))
+        if not eval_run:
+            raise ValueError(f"EvaluationRun {evaluation_run_id} not found")
+
+        # Mark running
+        eval_run.status = "running"
+        eval_run.task_id = self.request.id
+        session.commit()
+
+        self.update_state(state="PROGRESS", meta={
+            "stage": "inference", "progress": 0, "eval_run_id": evaluation_run_id,
+        })
+
+        # Step 1: Inference
+        def _progress(stage, current, total):
+            pct = int(80 * current / total) if total else 0
+            self.update_state(state="PROGRESS", meta={
+                "stage": stage, "progress": pct,
+                "current": current, "total": total,
+                "eval_run_id": evaluation_run_id,
+            })
+
+        infer_result = _run_inference_sync(
+            session, project_id, checkpoint_id, dataset_id,
+            progress_callback=_progress,
+        )
+        session.commit()
+
+        logger.info(
+            "Auto-eval inference done: %d/%d predicted",
+            infer_result["predicted"], infer_result["total"],
+        )
+
+        # Step 2: Compute metrics
+        self.update_state(state="PROGRESS", meta={
+            "stage": "evaluating", "progress": 85,
+            "eval_run_id": evaluation_run_id,
+        })
+
+        metrics = _compute_eval_metrics_sync(
+            session, project_id, checkpoint_id, dataset_id,
+        )
+
+        # Step 3: Save results
+        eval_run.metrics = metrics
+        eval_run.status = "completed" if "error" not in metrics else "failed"
+        if "error" in metrics:
+            eval_run.error_message = metrics["error"]
+        session.commit()
+
+        logger.info("Auto-eval completed: eval_run=%s", evaluation_run_id)
+
+        return {
+            "status": eval_run.status,
+            "evaluation_run_id": evaluation_run_id,
+            "predicted": infer_result["predicted"],
+            "metrics_summary": {
+                k: metrics.get(k) for k in ("accuracy", "f1_macro", "total_samples")
+            },
+        }
+
+    except Exception as e:
+        logger.exception("Auto-eval task failed: eval_run=%s", evaluation_run_id)
+        try:
+            eval_run = session.get(EvaluationRun, UUID(evaluation_run_id))
+            if eval_run:
+                eval_run.status = "failed"
+                eval_run.error_message = str(e)[:2000]
+                session.commit()
+        except Exception:
+            session.rollback()
         raise
     finally:
         session.close()
@@ -991,13 +1593,13 @@ def prepare_refine_queues(
         })
 
         queue_specs = [
-            ("预测矛盾", "refine_contradiction", contradiction_items),
-            ("高不确定性", "refine_low_conf", low_conf_items),
-            ("高熵样本", "refine_high_entropy", high_entropy_items),
+            ("预测矛盾", "refine_contradiction", contradiction_items, "contradiction"),
+            ("高不确定性", "refine_low_conf", low_conf_items, "low_confidence"),
+            ("高熵样本", "refine_high_entropy", high_entropy_items, "high_entropy"),
         ]
 
         created_queues = []
-        for name, qtype, items in queue_specs:
+        for name, qtype, items, strategy_name in queue_specs:
             if not items:
                 continue
             take = max(min_items, len([it for it in items if it[1] > 0]))
@@ -1013,6 +1615,10 @@ def prepare_refine_queues(
                 queue_type=qtype,
                 status="active",
                 total_items=len(items),
+                # ── P0: 队列溯源 ──
+                model_id=UUID(model_id),
+                strategy=strategy_name,
+                strategy_config={"max_per_queue": max_per_queue},
             )
             session.add(q)
             session.flush()
@@ -1048,6 +1654,10 @@ def prepare_refine_queues(
                     queue_type="refine_review",
                     status="active",
                     total_items=len(all_scored),
+                    # ── P0: 队列溯源 ──
+                    model_id=UUID(model_id),
+                    strategy="review_fallback",
+                    strategy_config={"max_per_queue": max_per_queue},
                 )
                 session.add(q)
                 session.flush()

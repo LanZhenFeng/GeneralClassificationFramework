@@ -12,25 +12,9 @@ class HashComputeRequest(BaseModel):
     hash_size: int = 16
 
 
-class HashComputeResponse(BaseModel):
-    computed: int
-
-
 class DedupScanRequest(BaseModel):
     hash_type: str = "phash"
     max_distance: int = 6
-
-
-class DedupGroupImage(BaseModel):
-    image_id: str
-    filename: str
-    path: str | None = None
-
-
-class DedupGroupResponse(BaseModel):
-    images: list[DedupGroupImage]
-    hash_type: str | None = None
-    group_size: int
 
 
 class DedupResolveRequest(BaseModel):

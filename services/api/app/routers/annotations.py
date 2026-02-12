@@ -60,6 +60,27 @@ async def annotate_image(
     )
     max_version = result.scalar() or 0
 
+    # P1: 如果来自 AL 队列，自动推断当前迭代
+    al_iteration_id = None
+    if payload.queue_item_id:
+        from app.models.active_learning import AnnotationQueueItem, AnnotationQueue, ALSession, ALIteration
+        qi = await db.get(AnnotationQueueItem, payload.queue_item_id)
+        if qi:
+            queue = await db.get(AnnotationQueue, qi.queue_id)
+            if queue and queue.session_id:
+                session_obj = await db.get(ALSession, queue.session_id)
+                if session_obj:
+                    # 查找当前迭代
+                    iter_result = await db.execute(
+                        select(ALIteration)
+                        .where(ALIteration.session_id == session_obj.id)
+                        .order_by(ALIteration.iteration_number.desc())
+                        .limit(1)
+                    )
+                    latest_iter = iter_result.scalar_one_or_none()
+                    if latest_iter:
+                        al_iteration_id = latest_iter.id
+
     annotation = Annotation(
         id=uuid4(),
         image_id=image_id,
@@ -69,6 +90,10 @@ async def annotate_image(
         confidence=payload.confidence,
         is_ignored=payload.is_ignored,
         version=max_version + 1,
+        # P1: 来源追踪
+        source=payload.source,
+        queue_item_id=payload.queue_item_id,
+        al_iteration_id=al_iteration_id,
     )
     db.add(annotation)
 
@@ -111,6 +136,8 @@ async def batch_annotate(
             annotation_type="manual",
             is_ignored=payload.is_ignored,
             version=max_version + 1,
+            # P1: 来源追踪
+            source=payload.source,
         )
         db.add(ann)
         annotations.append(ann)

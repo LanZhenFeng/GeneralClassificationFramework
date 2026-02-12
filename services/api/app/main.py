@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_settings
-from app.routers import active_learning, annotations, dedup, evaluation, images, models, projects, training
+from app.routers import active_learning, annotations, dedup, images, lineage, models, ops, projects, training
 
 settings = get_settings()
 
@@ -39,8 +39,9 @@ app.include_router(annotations.router, prefix="/api/v1")
 app.include_router(dedup.router, prefix="/api/v1")
 app.include_router(training.router, prefix="/api/v1")
 app.include_router(models.router, prefix="/api/v1")
-app.include_router(evaluation.router, prefix="/api/v1")
 app.include_router(active_learning.router, prefix="/api/v1")
+app.include_router(lineage.router, prefix="/api/v1")
+app.include_router(ops.router, prefix="/api/v1")
 
 
 @app.get("/api/v1/health")

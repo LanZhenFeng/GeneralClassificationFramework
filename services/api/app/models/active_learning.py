@@ -57,6 +57,20 @@ class ALIteration(TimestampMixin, Base):
         ForeignKey("model_checkpoints.id", ondelete="SET NULL"),
         nullable=True,
     )
+    # ── P1: 直接关联实验 ──
+    experiment_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("experiments.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    # ── P1: 快照 ID，用于溯源 ──
+    train_snapshot_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("dataset_snapshots.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    # training_completed | inference_completed | labeling_completed | queues_generated
+    status: Mapped[str | None] = mapped_column(String(30), nullable=True)
     metrics: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     action_taken: Mapped[str | None] = mapped_column(String(20), nullable=True)  # retrain|expand|relabel
 
@@ -85,6 +99,14 @@ class AnnotationQueue(TimestampMixin, Base):
     )  # active|completed|cancelled
     total_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     completed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    # ── P0: 队列溯源（哪个模型、什么策略生成的） ──
+    model_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("model_checkpoints.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    strategy: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    strategy_config: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
 
 class AnnotationQueueItem(Base):

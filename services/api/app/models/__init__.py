@@ -12,7 +12,7 @@ from app.models.image import (
 )
 from app.models.annotation import Annotation
 from app.models.dataset import Dataset, DatasetImage, DatasetSnapshot
-from app.models.experiment import Experiment, ModelCheckpoint
+from app.models.experiment import EvaluationRun, Experiment, ModelCheckpoint, ModelVersion, RegisteredModel, TrainingConfigTemplate
 from app.models.prediction import Prediction
 from app.models.active_learning import (
     ALIteration,
@@ -37,6 +37,10 @@ __all__ = [
     "DatasetImage",
     "Experiment",
     "ModelCheckpoint",
+    "RegisteredModel",
+    "ModelVersion",
+    "TrainingConfigTemplate",
+    "EvaluationRun",
     "Prediction",
     "ALSession",
     "ALIteration",

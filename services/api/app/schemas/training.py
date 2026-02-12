@@ -37,6 +37,29 @@ class DatasetSplitRequest(BaseModel):
     stratified: bool = True
 
 
+# --- Dataset Snapshot ---
+class DatasetSnapshotResponse(BaseModel):
+    id: UUID
+    dataset_id: UUID
+    experiment_id: UUID | None
+    version_tag: str
+    al_iteration: int
+    total_images: int
+    labeled_images: int
+    class_distribution: dict | None
+    manifest_path: str | None
+    notes: str | None
+    # P0 新字段
+    train_count: int = 0
+    val_count: int = 0
+    test_count: int = 0
+    split_seed: int | None = None
+    created_by: str = "training"
+    created_at: datetime | None = None
+
+    model_config = {"from_attributes": True}
+
+
 # --- Experiment ---
 class ExperimentCreate(BaseModel):
     name: str = Field(..., max_length=255)
@@ -48,6 +71,13 @@ class ExperimentResponse(BaseModel):
     id: UUID
     project_id: UUID
     dataset_id: UUID | None
+    # P0: 补全溯源字段
+    test_dataset_id: UUID | None = None
+    train_snapshot_id: UUID | None = None
+    test_snapshot_id: UUID | None = None
+    split_seed: int | None = None
+    full_config: dict | None = None
+
     name: str
     hydra_config: dict | None
     status: str
@@ -100,7 +130,16 @@ class ModelCheckpointResponse(BaseModel):
     is_registered: bool
     is_exported_onnx: bool
     onnx_path: str | None
+    # P0: 模型可识别性
+    name: str | None = None
+    description: str | None = None
+    lifecycle_stage: str = "discovered"
+    file_checksum: str | None = None
     created_at: datetime
+    # 关联上下文（由 list API 填充，ORM 无对应字段）
+    experiment_name: str | None = None
+    experiment_status: str | None = None
+    dataset_name: str | None = None
 
     model_config = {"from_attributes": True}
 
@@ -111,18 +150,3 @@ class InferenceRequest(BaseModel):
     dataset_id: UUID | None = None
     image_ids: list[UUID] | None = None
     batch_size: int = 64
-
-
-class InferenceResultResponse(BaseModel):
-    image_id: UUID
-    predictions: dict
-    predicted_label: str | None
-    confidence: float | None
-
-
-class EvaluationResponse(BaseModel):
-    dataset_id: UUID | None
-    model_id: UUID
-    total_images: int
-    metrics: dict  # overall and per-class metrics
-    threshold: float = 0.5

@@ -15,13 +15,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.database import get_db
 from app.models.annotation import Annotation
-from app.models.dataset import Dataset, DatasetImage
-from app.models.experiment import Experiment, ModelCheckpoint
+from app.models.dataset import Dataset, DatasetImage, DatasetSnapshot
+from app.models.experiment import EvaluationRun, Experiment, ModelCheckpoint
 from app.models.image import Image
 from app.models.project import Label, Project
 from app.schemas.training import (
     DatasetCreate,
     DatasetResponse,
+    DatasetSnapshotResponse,
     DatasetSplitRequest,
     DiscoverModelsRequest,
     ExperimentCreate,
@@ -363,18 +364,40 @@ async def update_experiment(
 async def list_models(
     project_id: UUID,
     registered_only: bool = False,
+    checkpoint_type: str | None = Query(None, description="Filter by type: best|last|epoch_*"),
+    experiment_id: UUID | None = Query(None, description="Filter by experiment"),
     db: AsyncSession = Depends(get_db),
 ):
+    """List model checkpoints with rich experiment context.
+
+    Returns checkpoints enriched with experiment_name, experiment_status, and dataset_name
+    so the frontend can properly group and display them.
+    """
     query = (
-        select(ModelCheckpoint)
+        select(ModelCheckpoint, Experiment, Dataset)
         .join(Experiment, ModelCheckpoint.experiment_id == Experiment.id)
+        .outerjoin(Dataset, Experiment.dataset_id == Dataset.id)
         .where(Experiment.project_id == project_id)
     )
     if registered_only:
         query = query.where(ModelCheckpoint.is_registered == True)
+    if checkpoint_type:
+        query = query.where(ModelCheckpoint.checkpoint_type == checkpoint_type)
+    if experiment_id:
+        query = query.where(ModelCheckpoint.experiment_id == experiment_id)
     query = query.order_by(desc(ModelCheckpoint.created_at))
     result = await db.execute(query)
-    return result.scalars().all()
+    rows = result.all()
+
+    # Enrich with context fields
+    enriched = []
+    for ckpt, exp, ds in rows:
+        resp = ModelCheckpointResponse.model_validate(ckpt)
+        resp.experiment_name = exp.name if exp else None
+        resp.experiment_status = exp.status if exp else None
+        resp.dataset_name = ds.name if ds else None
+        enriched.append(resp)
+    return enriched
 
 
 @router.post("/projects/{project_id}/models/discover")
@@ -383,7 +406,15 @@ async def discover_models(
     payload: DiscoverModelsRequest,
     db: AsyncSession = Depends(get_db),
 ):
-    """Auto-discover model checkpoints from an output directory."""
+    """Auto-discover model checkpoints from an output directory.
+
+    Discovered checkpoints start as is_registered=False, lifecycle_stage='discovered'.
+    They must be explicitly registered via the registry API.
+    If no matching experiment exists, one is created with status='external' to
+    distinguish from normal training runs.
+    """
+    import hashlib as _hashlib
+
     checkpoints_dir = Path(payload.output_dir)
     if not checkpoints_dir.exists():
         raise HTTPException(status_code=400, detail="Directory not found")
@@ -391,6 +422,9 @@ async def discover_models(
     found = []
     for ext in ("*.pt", "*.pth"):
         found.extend(checkpoints_dir.rglob(ext))
+
+    if not found:
+        return {"discovered": 0, "checkpoints": []}
 
     result = await db.execute(
         select(Experiment)
@@ -403,61 +437,86 @@ async def discover_models(
     experiment = result.scalar_one_or_none()
 
     if not experiment:
+        # 标记为 external 而非 completed，方便区分正常训练产出
         experiment = Experiment(
             id=uuid4(),
             project_id=project_id,
-            name=f"Discovered from {checkpoints_dir.name}",
+            name=f"External: {checkpoints_dir.name}",
             output_dir=payload.output_dir,
-            status="completed",
+            status="external",
         )
         db.add(experiment)
         await db.flush()
 
-    registered = []
+    discovered = []
     for ckpt_path in found:
-        name = ckpt_path.stem.lower()
-        if "best" in name:
+        stem = ckpt_path.stem.lower()
+        if "best" in stem:
             ckpt_type = "best"
-        elif "last" in name:
+        elif "last" in stem:
             ckpt_type = "last"
         else:
-            ckpt_type = f"epoch_{name}"
+            ckpt_type = f"epoch_{stem}"
 
+        # 去重：同一 file_path 不重复导入
         existing = await db.execute(
             select(ModelCheckpoint).where(ModelCheckpoint.file_path == str(ckpt_path))
         )
         if existing.scalar_one_or_none():
             continue
 
+        # 计算校验和
+        file_checksum = None
+        try:
+            sha256 = _hashlib.sha256()
+            with open(ckpt_path, "rb") as f:
+                for chunk in iter(lambda: f.read(8192), b""):
+                    sha256.update(chunk)
+            file_checksum = sha256.hexdigest()
+        except Exception:
+            pass
+
+        ckpt_name = f"{experiment.name}/{ckpt_type}"
+
         ckpt = ModelCheckpoint(
             id=uuid4(),
             experiment_id=experiment.id,
             checkpoint_type=ckpt_type,
             file_path=str(ckpt_path),
-            is_registered=True,
+            # 修复: discovered ≠ registered
+            is_registered=False,
+            name=ckpt_name,
+            lifecycle_stage="discovered",
+            file_checksum=file_checksum,
         )
         db.add(ckpt)
-        registered.append({"path": str(ckpt_path), "type": ckpt_type})
+        discovered.append({"id": str(ckpt.id), "path": str(ckpt_path), "type": ckpt_type, "name": ckpt_name})
 
     await db.flush()
-    return {"discovered": len(registered), "checkpoints": registered}
+    return {"discovered": len(discovered), "checkpoints": discovered}
 
 
-@router.patch("/projects/{project_id}/models/{model_id}/register")
+@router.patch("/projects/{project_id}/models/{model_id}/register",
+               deprecated=True)
 async def register_model(
     project_id: UUID,
     model_id: UUID,
     db: AsyncSession = Depends(get_db),
 ):
+    """[已废弃] 请使用 POST /projects/{project_id}/registry 注册模型到注册表。
+
+    此端点仅保留向后兼容，不再改变 is_registered 标记。
+    """
     ckpt = await db.get(ModelCheckpoint, model_id)
     if not ckpt:
         raise HTTPException(status_code=404, detail="Checkpoint not found")
     exp = await db.get(Experiment, ckpt.experiment_id)
     if not exp or exp.project_id != project_id:
         raise HTTPException(status_code=404, detail="Checkpoint not found")
-    ckpt.is_registered = True
-    await db.flush()
-    return {"message": "Model registered"}
+    return {
+        "message": "Deprecated: use POST /projects/{project_id}/registry instead",
+        "checkpoint_id": str(model_id),
+    }
 
 
 # --- Training Execution (Celery) ---
@@ -511,6 +570,7 @@ async def start_training(
         id=uuid4(),
         project_id=project_id,
         dataset_id=payload.train_dataset_id,
+        test_dataset_id=payload.test_dataset_id,  # P0: 记录测试集
         name=exp_name,
         hydra_config=payload.config,
         status="queued",
@@ -610,7 +670,10 @@ async def cancel_task(project_id: UUID, task_id: str):
 # --- Dataset Snapshots (Version Management) API ---
 
 
-@router.get("/projects/{project_id}/datasets/{dataset_id}/snapshots")
+@router.get(
+    "/projects/{project_id}/datasets/{dataset_id}/snapshots",
+    response_model=list[DatasetSnapshotResponse],
+)
 async def list_dataset_snapshots(
     project_id: UUID,
     dataset_id: UUID,
@@ -627,22 +690,7 @@ async def list_dataset_snapshots(
         .where(DatasetSnapshot.dataset_id == dataset_id)
         .order_by(desc(DatasetSnapshot.created_at))
     )
-    snapshots = result.scalars().all()
-    return [
-        {
-            "id": str(s.id),
-            "version_tag": s.version_tag,
-            "al_iteration": s.al_iteration,
-            "total_images": s.total_images,
-            "labeled_images": s.labeled_images,
-            "class_distribution": s.class_distribution,
-            "experiment_id": str(s.experiment_id) if s.experiment_id else None,
-            "manifest_path": s.manifest_path,
-            "notes": s.notes,
-            "created_at": s.created_at.isoformat() if s.created_at else None,
-        }
-        for s in snapshots
-    ]
+    return result.scalars().all()
 
 
 # --- Experiment Summary API ---
@@ -795,13 +843,14 @@ async def get_experiments_summary(
         if exp.hydra_config:
             backbone = exp.hydra_config.get("model", {}).get("backbone", "unknown")
 
-        # Find best checkpoint for this experiment
+        # Find best checkpoint for this experiment (prefer best, then last)
         ckpt_result = await db.execute(
             select(ModelCheckpoint)
-            .where(ModelCheckpoint.experiment_id == exp.id, ModelCheckpoint.is_registered == True)
+            .where(ModelCheckpoint.experiment_id == exp.id)
             .order_by(
-                # Prefer "best" type, then "last"
+                # Prefer "best" type, then "last", then others
                 desc(ModelCheckpoint.checkpoint_type == "best"),
+                desc(ModelCheckpoint.checkpoint_type == "last"),
                 desc(ModelCheckpoint.created_at),
             )
             .limit(1)
@@ -819,6 +868,19 @@ async def get_experiments_summary(
                     test_eval["dataset_name"] = tds.name
                     break
 
+        # ── P0: 获取数据集名称（溯源展示） ──
+        train_ds_name = None
+        test_ds_name = None
+        if exp.dataset_id:
+            train_ds = await db.get(Dataset, exp.dataset_id)
+            if train_ds:
+                train_ds_name = train_ds.name
+        test_ds_id = getattr(exp, "test_dataset_id", None)
+        if test_ds_id:
+            test_ds_obj = await db.get(Dataset, test_ds_id)
+            if test_ds_obj:
+                test_ds_name = test_ds_obj.name
+
         summaries.append({
             "experiment_id": str(exp.id),
             "name": exp.name,
@@ -829,6 +891,13 @@ async def get_experiments_summary(
             "train_metrics": train_metrics,
             "test_eval": test_eval,
             "checkpoint_id": str(ckpt.id) if ckpt else None,
+            # P0: 溯源信息
+            "dataset_id": str(exp.dataset_id) if exp.dataset_id else None,
+            "dataset_name": train_ds_name,
+            "test_dataset_id": str(test_ds_id) if test_ds_id else None,
+            "test_dataset_name": test_ds_name,
+            "train_snapshot_id": str(exp.train_snapshot_id) if getattr(exp, "train_snapshot_id", None) else None,
+            "split_seed": getattr(exp, "split_seed", None),
         })
 
     latest = summaries[0] if summaries else None
@@ -1040,4 +1109,193 @@ async def get_evaluation_metrics(
             "matrix": cm,
         },
         "total_samples": total_samples,
+    }
+
+
+# --- Evaluation Runs (persistent, auto/manual) ---
+
+
+class EvaluationRunCreate(BaseModel):
+    checkpoint_id: UUID
+    dataset_id: UUID
+
+
+@router.get("/projects/{project_id}/evaluations")
+async def list_evaluations(
+    project_id: UUID,
+    experiment_id: UUID | None = Query(None),
+    checkpoint_id: UUID | None = Query(None),
+    status: str | None = Query(None),
+    dataset_type: str | None = Query(None),
+    checkpoint_type: str | None = Query(None),
+    db: AsyncSession = Depends(get_db),
+):
+    """List all evaluation runs for a project, with optional filters.
+
+    Returns enriched records with experiment_name, checkpoint_name,
+    checkpoint_type, and dataset_name for frontend display.
+    """
+    query = (
+        select(
+            EvaluationRun,
+            Experiment.name.label("experiment_name"),
+            ModelCheckpoint.name.label("checkpoint_name"),
+            ModelCheckpoint.checkpoint_type.label("checkpoint_type"),
+            Dataset.name.label("dataset_name"),
+            DatasetSnapshot.version_tag.label("snapshot_version_tag"),
+        )
+        .join(Experiment, EvaluationRun.experiment_id == Experiment.id)
+        .join(ModelCheckpoint, EvaluationRun.checkpoint_id == ModelCheckpoint.id)
+        .join(Dataset, EvaluationRun.dataset_id == Dataset.id)
+        .outerjoin(DatasetSnapshot, EvaluationRun.dataset_snapshot_id == DatasetSnapshot.id)
+        .where(EvaluationRun.project_id == project_id)
+    )
+
+    if experiment_id:
+        query = query.where(EvaluationRun.experiment_id == experiment_id)
+    if checkpoint_id:
+        query = query.where(EvaluationRun.checkpoint_id == checkpoint_id)
+    if status:
+        query = query.where(EvaluationRun.status == status)
+    if dataset_type:
+        query = query.where(EvaluationRun.dataset_type == dataset_type)
+    if checkpoint_type:
+        query = query.where(ModelCheckpoint.checkpoint_type == checkpoint_type)
+
+    query = query.order_by(desc(EvaluationRun.created_at))
+    result = await db.execute(query)
+    rows = result.all()
+
+    return [
+        {
+            "id": str(er.id),
+            "project_id": str(er.project_id),
+            "experiment_id": str(er.experiment_id),
+            "checkpoint_id": str(er.checkpoint_id),
+            "dataset_id": str(er.dataset_id),
+            "dataset_type": er.dataset_type,
+            "dataset_version": er.dataset_version,
+            "dataset_snapshot_id": str(er.dataset_snapshot_id) if er.dataset_snapshot_id else None,
+            "dataset_snapshot_version_tag": snap_vtag,
+            "status": er.status,
+            "error_message": er.error_message,
+            "task_id": er.task_id,
+            "metrics": er.metrics,
+            "triggered_by": er.triggered_by,
+            "experiment_name": exp_name,
+            "checkpoint_name": ckpt_name,
+            "checkpoint_type": ckpt_type,
+            "dataset_name": ds_name,
+            "created_at": er.created_at.isoformat() if er.created_at else None,
+            "updated_at": er.updated_at.isoformat() if er.updated_at else None,
+        }
+        for er, exp_name, ckpt_name, ckpt_type, ds_name, snap_vtag in rows
+    ]
+
+
+@router.post("/projects/{project_id}/evaluations", status_code=201)
+async def create_evaluation(
+    project_id: UUID,
+    body: EvaluationRunCreate,
+    db: AsyncSession = Depends(get_db),
+):
+    """Manually trigger an evaluation run (inference + metrics) for a checkpoint on a dataset."""
+    from app.tasks.training_tasks import run_auto_eval
+
+    # Validate checkpoint exists and belongs to this project
+    ckpt = await db.get(ModelCheckpoint, body.checkpoint_id)
+    if not ckpt:
+        raise HTTPException(status_code=404, detail="Checkpoint not found")
+
+    exp = await db.get(Experiment, ckpt.experiment_id)
+    if not exp or exp.project_id != project_id:
+        raise HTTPException(status_code=404, detail="Checkpoint does not belong to this project")
+
+    # Validate dataset and auto-detect type
+    ds = await db.get(Dataset, body.dataset_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="Dataset not found")
+
+    eval_run = EvaluationRun(
+        id=uuid4(),
+        project_id=project_id,
+        experiment_id=exp.id,
+        checkpoint_id=body.checkpoint_id,
+        dataset_id=body.dataset_id,
+        dataset_type=ds.dataset_type,  # 自动从 Dataset 读取，无需前端传递
+        dataset_version=ds.version,
+        status="pending",
+        triggered_by="manual",
+    )
+    db.add(eval_run)
+    await db.commit()
+    await db.refresh(eval_run)
+
+    # Dispatch Celery task
+    task = run_auto_eval.delay(
+        str(project_id),
+        str(body.checkpoint_id),
+        str(body.dataset_id),
+        str(eval_run.id),
+    )
+
+    return {
+        "id": str(eval_run.id),
+        "status": eval_run.status,
+        "task_id": task.id,
+        "triggered_by": eval_run.triggered_by,
+    }
+
+
+@router.delete("/projects/{project_id}/evaluations/{evaluation_id}")
+async def delete_evaluation(
+    project_id: UUID,
+    evaluation_id: UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    """Delete an evaluation run record."""
+    eval_run = await db.get(EvaluationRun, evaluation_id)
+    if not eval_run or eval_run.project_id != project_id:
+        raise HTTPException(status_code=404, detail="Evaluation run not found")
+
+    await db.delete(eval_run)
+    await db.commit()
+    return {"deleted": True}
+
+
+@router.post("/projects/{project_id}/evaluations/{evaluation_id}/retry")
+async def retry_evaluation(
+    project_id: UUID,
+    evaluation_id: UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    """Retry a failed evaluation run — resets status to pending and re-dispatches task."""
+    from app.tasks.training_tasks import run_auto_eval
+
+    eval_run = await db.get(EvaluationRun, evaluation_id)
+    if not eval_run or eval_run.project_id != project_id:
+        raise HTTPException(status_code=404, detail="Evaluation run not found")
+
+    if eval_run.status not in ("failed",):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot retry evaluation in '{eval_run.status}' state (only 'failed' allowed)",
+        )
+
+    eval_run.status = "pending"
+    eval_run.error_message = None
+    eval_run.task_id = None
+    await db.commit()
+
+    task = run_auto_eval.delay(
+        str(project_id),
+        str(eval_run.checkpoint_id),
+        str(eval_run.dataset_id),
+        str(eval_run.id),
+    )
+
+    return {
+        "id": str(eval_run.id),
+        "status": "pending",
+        "task_id": task.id,
     }

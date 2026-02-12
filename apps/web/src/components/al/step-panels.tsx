@@ -22,6 +22,7 @@ import {
   type ALStatusData,
   type DatasetData,
   type EvalMetricsData,
+  type EvaluationRunData,
   type ExperimentData,
   type ExperimentSummaryItem,
   type ModelCheckpointData,
@@ -1051,7 +1052,7 @@ export function TrainPanel({ projectId, status, onNext }: TrainPanelProps) {
 }
 
 // ============================================================================
-// Step 5: Evaluate (Inference + Metrics Dashboard)
+// Step 5: Evaluate — Auto eval list + manual trigger + metrics dashboard
 // ============================================================================
 
 interface EvalPanelProps {
@@ -1062,21 +1063,40 @@ interface EvalPanelProps {
 
 export function EvalPanel({ projectId, status, onNext }: EvalPanelProps) {
   const queryClient = useQueryClient();
-  const [selectedModelId, setSelectedModelId] = useState("");
-  const [inferDatasetId, setInferDatasetId] = useState("");
-  const [inferTarget, setInferTarget] = useState<"dataset" | "pool">("dataset");
-  const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
-  const [metricsModelId, setMetricsModelId] = useState("");
-  const [metricsDatasetId, setMetricsDatasetId] = useState("");
+  // Filters
+  const [filterCkptType, setFilterCkptType] = useState<string>("all");
+  const [filterStatus, setFilterStatus] = useState<string>("all");
+  const [filterDsType, setFilterDsType] = useState<string>("all");
+  // Manual eval dialog
+  const [showManualDialog, setShowManualDialog] = useState(false);
+  const [manualCkptId, setManualCkptId] = useState("");
+  const [manualDatasetId, setManualDatasetId] = useState("");
+  // Detail expansion
+  const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
 
-  // Experiment summary for auto-overview
+  // ── Data queries ──
+
   const { data: summary } = useQuery({
     queryKey: ["experiments-summary", projectId],
     queryFn: () => trainingApi.getExperimentsSummary(projectId, 10),
   });
 
-  const { data: models } = useQuery({
-    queryKey: ["models", projectId],
+  // Evaluation runs (persistent) — auto-refresh every 5s
+  const { data: evalRuns = [], isLoading: evalRunsLoading } = useQuery({
+    queryKey: ["evaluation-runs", projectId],
+    queryFn: () => trainingApi.listEvaluations(projectId),
+    refetchInterval: (query) => {
+      const data = query.state.data;
+      const hasActive = data?.some(
+        (r: EvaluationRunData) => r.status === "pending" || r.status === "running"
+      );
+      return hasActive ? 5000 : 30000;
+    },
+  });
+
+  // All checkpoints (for manual eval selector)
+  const { data: allModels } = useQuery({
+    queryKey: ["models", projectId, "all"],
     queryFn: () => trainingApi.listModels(projectId),
   });
 
@@ -1085,62 +1105,53 @@ export function EvalPanel({ projectId, status, onNext }: EvalPanelProps) {
     queryFn: () => trainingApi.listDatasets(projectId),
   });
 
-  const { data: taskStatus } = useQuery({
-    queryKey: ["task-status", projectId, activeTaskId],
-    queryFn: () => tasksApi.getStatus(projectId, activeTaskId!),
-    enabled: !!activeTaskId,
-    refetchInterval: (query) => {
-      const state = query.state.data?.state;
-      if (state === "SUCCESS" || state === "FAILURE") return false;
-      return 3000;
+  // ── Mutations ──
+
+  const createEvalMutation = useMutation({
+    mutationFn: (params: { checkpoint_id: string; dataset_id: string }) =>
+      trainingApi.createEvaluation(projectId, params),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["evaluation-runs", projectId] });
+      setShowManualDialog(false);
+      setManualCkptId("");
+      setManualDatasetId("");
     },
   });
 
-  // Handle task completion — auto-fill metrics selectors
-  useEffect(() => {
-    if (!taskStatus) return;
-    if (taskStatus.state === "SUCCESS") {
-      queryClient.invalidateQueries({ queryKey: ["al-status", projectId] });
-      queryClient.invalidateQueries({ queryKey: ["experiments", projectId] });
-      queryClient.invalidateQueries({ queryKey: ["experiments-summary", projectId] });
-
-      // Auto-fill metrics selectors after inference completes
-      if (selectedModelId && !metricsModelId) {
-        setMetricsModelId(selectedModelId);
-      }
-      if (inferTarget === "dataset" && inferDatasetId && !metricsDatasetId) {
-        setMetricsDatasetId(inferDatasetId);
-      }
-
-      const timer = setTimeout(() => setActiveTaskId(null), 2000);
-      return () => clearTimeout(timer);
-    }
-  }, [taskStatus?.state, queryClient, projectId, selectedModelId, inferDatasetId, inferTarget, metricsModelId, metricsDatasetId]);
-
-  // Fetch evaluation metrics
-  const { data: evalMetrics, isLoading: metricsLoading } = useQuery({
-    queryKey: ["eval-metrics", projectId, metricsModelId, metricsDatasetId],
-    queryFn: () => trainingApi.getEvalMetrics(projectId, metricsModelId, metricsDatasetId),
-    enabled: !!metricsModelId && !!metricsDatasetId,
-  });
-
-  const inferMutation = useMutation({
-    mutationFn: () =>
-      trainingApi.startInference(projectId, {
-        model_id: selectedModelId,
-        dataset_id: inferTarget === "dataset" ? inferDatasetId : undefined,
-        target: inferTarget,
-      }),
-    onSuccess: (data) => {
-      setActiveTaskId(data.task_id);
-      queryClient.invalidateQueries({ queryKey: ["al-status", projectId] });
+  const retryMutation = useMutation({
+    mutationFn: (evalId: string) => trainingApi.retryEvaluation(projectId, evalId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["evaluation-runs", projectId] });
     },
   });
 
-  const isInferring = taskStatus?.state === "PROGRESS" || taskStatus?.state === "STARTED";
-  const isInferFailed = taskStatus?.state === "FAILURE";
-  const isInferDone = taskStatus?.state === "SUCCESS";
-  const testDs = datasets?.filter((d: DatasetData) => d.dataset_type === "test") ?? [];
+  const deleteMutation = useMutation({
+    mutationFn: (evalId: string) => trainingApi.deleteEvaluation(projectId, evalId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["evaluation-runs", projectId] });
+      if (expandedRunId) setExpandedRunId(null);
+    },
+  });
+
+  // ── Filtered runs ──
+
+  const filteredRuns = evalRuns.filter((r: EvaluationRunData) => {
+    if (filterCkptType !== "all" && r.checkpoint_type !== filterCkptType) return false;
+    if (filterStatus !== "all" && r.status !== filterStatus) return false;
+    if (filterDsType !== "all" && r.dataset_type !== filterDsType) return false;
+    return true;
+  });
+
+  // ── Summary stats from latest completed evals ──
+
+  const completedRuns = evalRuns.filter((r: EvaluationRunData) => r.status === "completed" && r.metrics);
+  const latestTest = completedRuns.find((r: EvaluationRunData) => r.dataset_type === "test");
+  const latestTrain = completedRuns.find((r: EvaluationRunData) => r.dataset_type === "train");
+
+  const pendingOrRunning = evalRuns.filter(
+    (r: EvaluationRunData) => r.status === "pending" || r.status === "running"
+  ).length;
+  const failedCount = evalRuns.filter((r: EvaluationRunData) => r.status === "failed").length;
 
   // Summary data
   const expSummaries = summary?.experiments ?? [];
@@ -1148,35 +1159,79 @@ export function EvalPanel({ projectId, status, onNext }: EvalPanelProps) {
 
   return (
     <div className="space-y-6">
+      {/* ── Header ── */}
       <div className="flex items-center justify-between">
         <div>
-          <h3 className="text-lg font-semibold text-foreground">推理评估</h3>
+          <h3 className="text-lg font-semibold text-foreground">评估中心</h3>
           <p className="text-sm text-muted-foreground mt-1">
-            查看实验效果概览，运行推理并查看详细评估指标
+            训练完成后自动评估，也可手动触发任意模型的评估
           </p>
         </div>
         <div className="text-right">
-          <p className="text-2xl font-mono text-[var(--color-neon-cyan)]">{status.steps.evaluate.count}</p>
-          <p className="text-xs text-muted-foreground">条预测</p>
+          <p className="text-2xl font-mono text-[var(--color-neon-cyan)]">{completedRuns.length}</p>
+          <p className="text-xs text-muted-foreground">项评估完成</p>
         </div>
       </div>
 
-      {/* ======== Area A: Auto Experiment Overview ======== */}
+      {/* ── Quick Stats Bar ── */}
+      <div className="grid grid-cols-4 gap-3">
+        <div className="p-3 rounded-lg border border-[var(--color-neon-cyan)]/20 bg-card text-center">
+          <p className="text-lg font-mono text-[var(--color-neon-cyan)]">
+            {latestTest?.metrics?.accuracy != null
+              ? `${(latestTest.metrics.accuracy * 100).toFixed(1)}%`
+              : "—"}
+          </p>
+          <p className="text-[10px] text-muted-foreground">Test Acc</p>
+        </div>
+        <div className="p-3 rounded-lg border border-[var(--color-neon-green)]/20 bg-card text-center">
+          <p className="text-lg font-mono text-[var(--color-neon-green)]">
+            {latestTest?.metrics?.f1_macro != null
+              ? `${(latestTest.metrics.f1_macro * 100).toFixed(1)}%`
+              : "—"}
+          </p>
+          <p className="text-[10px] text-muted-foreground">Test F1</p>
+        </div>
+        <div className="p-3 rounded-lg border border-[var(--color-neon-cyan)]/20 bg-card text-center">
+          <p className="text-lg font-mono text-[var(--color-neon-cyan)]">
+            {latestTrain?.metrics?.f1_macro != null
+              ? `${(latestTrain.metrics.f1_macro * 100).toFixed(1)}%`
+              : "—"}
+          </p>
+          <p className="text-[10px] text-muted-foreground">Train F1</p>
+        </div>
+        <div className="p-3 rounded-lg border border-border bg-card text-center">
+          {pendingOrRunning > 0 ? (
+            <>
+              <p className="text-lg font-mono text-yellow-400 animate-pulse">{pendingOrRunning}</p>
+              <p className="text-[10px] text-muted-foreground">进行中</p>
+            </>
+          ) : failedCount > 0 ? (
+            <>
+              <p className="text-lg font-mono text-destructive">{failedCount}</p>
+              <p className="text-[10px] text-muted-foreground">失败</p>
+            </>
+          ) : (
+            <>
+              <p className="text-lg font-mono text-muted-foreground">{evalRuns.length}</p>
+              <p className="text-[10px] text-muted-foreground">总评估数</p>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* ======== Experiment Overview (kept from before) ======== */}
       {hasSummary && (
         <div className="grid gap-4 p-4 border border-[var(--color-neon-cyan)]/20 rounded-lg bg-card">
           <h4 className="text-sm font-semibold text-[var(--color-neon-cyan)]">
             实验效果概览
           </h4>
-
-          {/* Trend mini-chart (simple SVG sparkline for 3+ experiments) */}
           {expSummaries.length >= 3 && <ExperimentTrendChart experiments={expSummaries} />}
-
-          {/* Experiment summary table */}
           <div className="overflow-x-auto">
             <table className="w-full text-xs font-mono">
               <thead>
                 <tr className="border-b border-border">
                   <th className="text-left py-1.5 px-2 text-muted-foreground">实验</th>
+                  <th className="text-left py-1.5 px-2 text-muted-foreground">数据集</th>
                   <th className="text-left py-1.5 px-2 text-muted-foreground">骨架</th>
                   <th className="text-right py-1.5 px-2 text-muted-foreground">Val Acc</th>
                   <th className="text-right py-1.5 px-2 text-muted-foreground">Val F1</th>
@@ -1188,6 +1243,9 @@ export function EvalPanel({ projectId, status, onNext }: EvalPanelProps) {
                 {expSummaries.map((exp) => (
                   <tr key={exp.experiment_id} className="border-b border-border/50 hover:bg-secondary/50">
                     <td className="py-1.5 px-2 max-w-[140px] truncate" title={exp.name}>{exp.name}</td>
+                    <td className="py-1.5 px-2 max-w-[100px] truncate text-muted-foreground" title={exp.dataset_name || "—"}>
+                      {exp.dataset_name || "—"}
+                    </td>
                     <td className="py-1.5 px-2 text-muted-foreground">{exp.backbone}</td>
                     <td className="py-1.5 px-2 text-right text-[var(--color-neon-cyan)]">
                       {exp.train_metrics?.val_accuracy != null
@@ -1214,172 +1272,288 @@ export function EvalPanel({ projectId, status, onNext }: EvalPanelProps) {
               </tbody>
             </table>
           </div>
-
-          {/* Latest experiment highlight */}
           {summary?.latest && (
             <LatestExperimentCard latest={summary.latest} previous={summary.previous} />
           )}
         </div>
       )}
 
-      {/* ======== Area B: Inference Execution ======== */}
+      {/* ======== Evaluation Runs List ======== */}
       <div className="grid gap-4 p-4 border border-border rounded-lg bg-card">
-        <h4 className="text-sm font-semibold text-muted-foreground">运行推理</h4>
-        <div className="grid grid-cols-3 gap-4">
+        <div className="flex items-center justify-between">
+          <h4 className="text-sm font-semibold text-muted-foreground">评估记录</h4>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => setShowManualDialog(true)}
+          >
+            + 手动评估
+          </Button>
+        </div>
+
+        {/* Filters */}
+        <div className="flex flex-wrap items-center gap-2">
+          <Select value={filterCkptType} onValueChange={setFilterCkptType}>
+            <SelectTrigger className="w-[120px] h-8 text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">全部类型</SelectItem>
+              <SelectItem value="best">best</SelectItem>
+              <SelectItem value="last">last</SelectItem>
+              <SelectItem value="epoch">epoch</SelectItem>
+            </SelectContent>
+          </Select>
+          <Select value={filterStatus} onValueChange={setFilterStatus}>
+            <SelectTrigger className="w-[120px] h-8 text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">全部状态</SelectItem>
+              <SelectItem value="completed">已完成</SelectItem>
+              <SelectItem value="running">进行中</SelectItem>
+              <SelectItem value="pending">等待中</SelectItem>
+              <SelectItem value="failed">失败</SelectItem>
+            </SelectContent>
+          </Select>
+          <Select value={filterDsType} onValueChange={setFilterDsType}>
+            <SelectTrigger className="w-[120px] h-8 text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">全部数据</SelectItem>
+              <SelectItem value="test">测试集</SelectItem>
+              <SelectItem value="train">训练集</SelectItem>
+            </SelectContent>
+          </Select>
+          <span className="text-xs text-muted-foreground ml-auto">
+            {filteredRuns.length} / {evalRuns.length} 条记录
+          </span>
+        </div>
+
+        {/* Runs list */}
+        {evalRunsLoading ? (
+          <p className="text-sm text-muted-foreground font-mono animate-pulse py-4 text-center">
+            加载评估记录...
+          </p>
+        ) : filteredRuns.length === 0 ? (
+          <p className="text-sm text-muted-foreground text-center py-6">
+            {evalRuns.length === 0
+              ? "暂无评估记录。训练完成后将自动触发评估，或点击「+ 手动评估」"
+              : "没有匹配当前过滤条件的记录"}
+          </p>
+        ) : (
           <div className="space-y-2">
-            <label className="text-xs text-muted-foreground">选择模型</label>
-            <Select value={selectedModelId} onValueChange={setSelectedModelId}>
-              <SelectTrigger>
-                <SelectValue placeholder="选择模型" />
-              </SelectTrigger>
-              <SelectContent>
-                {models?.map((m: ModelCheckpointData) => (
-                  <SelectItem key={m.id} value={m.id}>
-                    {m.checkpoint_type} — {m.file_path.split("/").pop()}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            {filteredRuns.map((run: EvaluationRunData) => (
+              <EvalRunItem
+                key={run.id}
+                run={run}
+                isExpanded={expandedRunId === run.id}
+                onToggleExpand={() =>
+                  setExpandedRunId(expandedRunId === run.id ? null : run.id)
+                }
+                onRetry={() => retryMutation.mutate(run.id)}
+                onDelete={() => deleteMutation.mutate(run.id)}
+                isRetrying={retryMutation.isPending}
+              />
+            ))}
           </div>
-          <div className="space-y-2">
-            <label className="text-xs text-muted-foreground">推理目标</label>
-            <Select value={inferTarget} onValueChange={(v) => setInferTarget(v as "dataset" | "pool")}>
-              <SelectTrigger>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="dataset">指定数据集</SelectItem>
-                <SelectItem value="pool">未标注池</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-          {inferTarget === "dataset" && (
+        )}
+      </div>
+
+      {/* ======== Manual Eval Dialog ======== */}
+      {showManualDialog && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
+          <div className="bg-card border border-border rounded-xl p-6 w-full max-w-md space-y-4 shadow-xl">
+            <h4 className="text-sm font-semibold text-foreground">手动触发评估</h4>
+            <p className="text-xs text-muted-foreground">
+              选择一个模型检查点和数据集，系统将自动完成推理和评估。
+            </p>
+
+            <div className="space-y-2">
+              <label className="text-xs text-muted-foreground">模型检查点</label>
+              <Select value={manualCkptId} onValueChange={setManualCkptId}>
+                <SelectTrigger>
+                  <SelectValue placeholder="选择检查点" />
+                </SelectTrigger>
+                <SelectContent>
+                  {allModels?.map((m: ModelCheckpointData) => (
+                    <SelectItem key={m.id} value={m.id}>
+                      <span className="font-mono text-xs">
+                        {m.experiment_name || "?"} / {m.checkpoint_type}
+                        {m.metrics && (m.metrics as Record<string, number>).val_f1 != null && (
+                          ` (F1: ${((m.metrics as Record<string, number>).val_f1 * 100).toFixed(1)}%)`
+                        )}
+                      </span>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
             <div className="space-y-2">
               <label className="text-xs text-muted-foreground">数据集</label>
-              <Select value={inferDatasetId} onValueChange={setInferDatasetId}>
+              <Select value={manualDatasetId} onValueChange={setManualDatasetId}>
                 <SelectTrigger>
                   <SelectValue placeholder="选择数据集" />
                 </SelectTrigger>
                 <SelectContent>
                   {datasets?.map((d: DatasetData) => (
                     <SelectItem key={d.id} value={d.id}>
-                      {d.name} ({d.dataset_type})
+                      {d.name} ({d.dataset_type}, {d.image_count} 张)
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
             </div>
-          )}
-        </div>
 
-        <div className="space-y-3">
-          <div className="flex items-center gap-3">
-            <Button
-              onClick={() => inferMutation.mutate()}
-              disabled={!selectedModelId || inferMutation.isPending || isInferring}
-            >
-              {isInferring ? "推理中..." : "开始推理"}
-            </Button>
-            {isInferFailed && (
-              <Button
-                variant="outline"
-                size="sm"
-                className="text-destructive border-destructive/30"
-                onClick={() => setActiveTaskId(null)}
-              >
-                清除错误
+            <div className="flex justify-end gap-2 pt-2">
+              <Button variant="ghost" size="sm" onClick={() => setShowManualDialog(false)}>
+                取消
               </Button>
-            )}
-          </div>
-
-          {activeTaskId && (
-            <div className="space-y-2 p-3 border border-border rounded-lg bg-card/50">
-              {isInferFailed ? (
-                <div className="space-y-1">
-                  <Progress value={100} className="h-2 [&>div]:bg-destructive" />
-                  <p className="text-xs text-destructive font-mono">
-                    推理失败: {taskStatus?.error ?? "未知错误"}
-                  </p>
-                </div>
-              ) : isInferDone ? (
-                <div className="space-y-1">
-                  <Progress value={100} className="h-2 [&>div]:bg-[var(--color-neon-green)]" />
-                  <p className="text-xs text-[var(--color-neon-green)] font-mono">✓ 推理完成</p>
-                </div>
-              ) : (
-                <div className="space-y-1">
-                  <Progress value={taskStatus?.meta?.progress ?? 0} className="h-2" />
-                  <div className="flex items-center justify-between">
-                    <p className="text-xs text-muted-foreground font-mono">
-                      {taskStatus?.meta?.message
-                        ?? (taskStatus?.meta?.stage as string)
-                        ?? (taskStatus?.state === "PENDING" ? "等待执行..." : "处理中...")}
-                    </p>
-                    <p className="text-xs text-muted-foreground font-mono tabular-nums">
-                      {taskStatus?.meta?.progress ?? 0}%
-                    </p>
-                  </div>
-                </div>
-              )}
+              <Button
+                size="sm"
+                disabled={!manualCkptId || !manualDatasetId || createEvalMutation.isPending}
+                onClick={() =>
+                  createEvalMutation.mutate({
+                    checkpoint_id: manualCkptId,
+                    dataset_id: manualDatasetId,
+                  })
+                }
+              >
+                {createEvalMutation.isPending ? "提交中..." : "开始评估"}
+              </Button>
             </div>
-          )}
-        </div>
-      </div>
-
-      {/* Evaluation Metrics Dashboard */}
-      <div className="grid gap-4 p-4 border border-border rounded-lg bg-card">
-        <h4 className="text-sm font-semibold text-muted-foreground">详细评估仪表盘</h4>
-        <div className="grid grid-cols-2 gap-4">
-          <div className="space-y-2">
-            <label className="text-xs text-muted-foreground">评估模型</label>
-            <Select value={metricsModelId} onValueChange={setMetricsModelId}>
-              <SelectTrigger>
-                <SelectValue placeholder="选择模型" />
-              </SelectTrigger>
-              <SelectContent>
-                {models?.map((m: ModelCheckpointData) => (
-                  <SelectItem key={m.id} value={m.id}>
-                    {m.checkpoint_type} — {m.file_path.split("/").pop()}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-          <div className="space-y-2">
-            <label className="text-xs text-muted-foreground">测试集</label>
-            <Select value={metricsDatasetId} onValueChange={setMetricsDatasetId}>
-              <SelectTrigger>
-                <SelectValue placeholder="选择测试集" />
-              </SelectTrigger>
-              <SelectContent>
-                {testDs.map((d: DatasetData) => (
-                  <SelectItem key={d.id} value={d.id}>
-                    {d.name} ({d.image_count} 张)
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
           </div>
         </div>
-
-        {metricsLoading && (
-          <p className="text-sm text-muted-foreground font-mono animate-pulse">加载评估指标...</p>
-        )}
-
-        {evalMetrics && <MetricsDashboard metrics={evalMetrics} />}
-
-        {!metricsModelId && !metricsDatasetId && (
-          <p className="text-sm text-muted-foreground text-center py-4">
-            选择模型和测试集后自动加载评估指标
-          </p>
-        )}
-      </div>
+      )}
 
       {status.steps.evaluate.completed && (
         <div className="flex justify-end">
           <Button onClick={onNext} variant="default">
             下一步：分析决策 →
           </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ─── EvalRunItem: single evaluation run card ───
+
+function EvalRunItem({
+  run,
+  isExpanded,
+  onToggleExpand,
+  onRetry,
+  onDelete,
+  isRetrying,
+}: {
+  run: EvaluationRunData;
+  isExpanded: boolean;
+  onToggleExpand: () => void;
+  onRetry: () => void;
+  onDelete: () => void;
+  isRetrying: boolean;
+}) {
+  const statusConfig: Record<string, { color: string; label: string }> = {
+    completed: { color: "text-[var(--color-neon-green)]", label: "完成" },
+    running: { color: "text-yellow-400 animate-pulse", label: "运行中" },
+    pending: { color: "text-muted-foreground animate-pulse", label: "等待中" },
+    failed: { color: "text-destructive", label: "失败" },
+  };
+  const sc = statusConfig[run.status] ?? { color: "text-muted-foreground", label: run.status };
+
+  return (
+    <div className="border border-border rounded-lg overflow-hidden">
+      {/* Summary row */}
+      <div
+        className="flex items-center gap-3 px-3 py-2 cursor-pointer hover:bg-secondary/30 transition-colors"
+        onClick={run.status === "completed" ? onToggleExpand : undefined}
+      >
+        {/* Status dot */}
+        <span className={`text-xs font-semibold shrink-0 w-14 ${sc.color}`}>
+          {sc.label}
+        </span>
+
+        {/* Context */}
+        <div className="flex-1 min-w-0">
+          <p className="text-xs font-mono truncate">
+            {run.experiment_name || "?"}
+            <span className="text-muted-foreground"> / </span>
+            <span className="text-[var(--color-neon-cyan)]">{run.checkpoint_type || "?"}</span>
+            <span className="text-muted-foreground"> on </span>
+            <span>{run.dataset_name || "?"}</span>
+            <span className="text-muted-foreground">
+              {" "}({run.dataset_type}
+              {run.dataset_snapshot_version_tag
+                ? ` ${run.dataset_snapshot_version_tag}`
+                : run.dataset_version != null
+                ? ` v${run.dataset_version}`
+                : ""}
+              )
+            </span>
+          </p>
+        </div>
+
+        {/* Metrics preview */}
+        {run.status === "completed" && run.metrics && (
+          <div className="flex gap-3 shrink-0 text-xs font-mono">
+            <span className="text-[var(--color-neon-cyan)]">
+              Acc {(run.metrics.accuracy * 100).toFixed(1)}%
+            </span>
+            <span className="text-[var(--color-neon-green)]">
+              F1 {(run.metrics.f1_macro * 100).toFixed(1)}%
+            </span>
+          </div>
+        )}
+
+        {/* Triggered by badge */}
+        <span className={`text-[10px] px-1.5 py-0.5 rounded shrink-0 ${
+          run.triggered_by === "auto"
+            ? "bg-[var(--color-neon-cyan)]/10 text-[var(--color-neon-cyan)]"
+            : "bg-secondary text-muted-foreground"
+        }`}>
+          {run.triggered_by === "auto" ? "自动" : "手动"}
+        </span>
+
+        {/* Actions */}
+        <div className="flex gap-1 shrink-0">
+          {run.status === "failed" && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-6 px-2 text-xs text-yellow-400 hover:text-yellow-300"
+              onClick={(e) => { e.stopPropagation(); onRetry(); }}
+              disabled={isRetrying}
+            >
+              重试
+            </Button>
+          )}
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-6 px-2 text-xs text-destructive/60 hover:text-destructive"
+            onClick={(e) => { e.stopPropagation(); onDelete(); }}
+          >
+            删除
+          </Button>
+        </div>
+      </div>
+
+      {/* Error message */}
+      {run.status === "failed" && run.error_message && (
+        <div className="px-3 py-2 border-t border-border bg-destructive/5">
+          <p className="text-xs text-destructive font-mono break-all">
+            {run.error_message}
+          </p>
+        </div>
+      )}
+
+      {/* Expanded detail (metrics dashboard) */}
+      {isExpanded && run.status === "completed" && run.metrics && (
+        <div className="border-t border-border p-4 bg-card/50">
+          <MetricsDashboard metrics={run.metrics} />
         </div>
       )}
     </div>
@@ -1697,9 +1871,10 @@ export function DecisionPanel({ projectId, status, onGoToStep }: DecisionPanelPr
     queryFn: () => trainingApi.getExperimentsSummary(projectId, 10),
   });
 
+  // 决策阶段只需 best checkpoints
   const { data: models } = useQuery({
-    queryKey: ["models", projectId],
-    queryFn: () => trainingApi.listModels(projectId),
+    queryKey: ["models", projectId, "best"],
+    queryFn: () => trainingApi.listModels(projectId, { checkpointType: "best" }),
   });
 
   const { data: datasets } = useQuery({
@@ -1904,12 +2079,17 @@ export function DecisionPanel({ projectId, status, onGoToStep }: DecisionPanelPr
           <div className="space-y-2">
             <Select value={selectedModelId} onValueChange={setSelectedModelId}>
               <SelectTrigger>
-                <SelectValue placeholder="选择模型" />
+                <SelectValue placeholder="选择 Best 模型" />
               </SelectTrigger>
               <SelectContent>
                 {models?.map((m: ModelCheckpointData) => (
                   <SelectItem key={m.id} value={m.id}>
-                    {m.checkpoint_type}
+                    <span className="font-mono text-xs">
+                      {m.experiment_name || "?"} — {m.checkpoint_type}
+                      {m.metrics && (m.metrics as Record<string, number>).val_f1 != null && (
+                        ` (F1: ${((m.metrics as Record<string, number>).val_f1 * 100).toFixed(1)}%)`
+                      )}
+                    </span>
                   </SelectItem>
                 ))}
               </SelectContent>

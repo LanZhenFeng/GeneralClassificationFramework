@@ -1,6 +1,6 @@
 "use client";
 
-import { use, useState, useRef, useEffect } from "react";
+import { use, useState, useRef, useEffect, useMemo } from "react";
 import { useRouter } from "next/navigation";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { NavBar } from "@/components/nav-bar";
@@ -17,12 +17,16 @@ import {
 } from "@/components/ui/dialog";
 import { Progress } from "@/components/ui/progress";
 import {
-  projectsApi, imagesApi, trainingApi, annotationsApi, dedupApi, tasksApi,
+  projectsApi, imagesApi, trainingApi, annotationsApi, dedupApi, tasksApi, lineageApi, opsApi,
   type Label, type DatasetData, type ExperimentData, type ModelCheckpointData,
   type DedupGroup, type DedupGroupDetail, type SourceDeleteImpact, type TaskStatus,
+  type RegisteredModelData, type LineageDAG, type SnapshotDiffData, type DatasetSnapshotData,
+  type ConfigTemplateData, type DatasetHealthData,
 } from "@/lib/api";
 import Link from "next/link";
-import { ImportDialog } from "@/components/data/import-dialog";
+import { LineageDagView } from "@/components/lineage/lineage-dag";
+import { SnapshotDiffPanel } from "@/components/lineage/snapshot-diff";
+import { ExperimentComparePanel } from "@/components/lineage/experiment-compare";
 
 const taskTypeLabels: Record<string, string> = {
   binary: "二分类",
@@ -422,6 +426,7 @@ export default function ProjectDetailPage({ params }: { params: Promise<{ id: st
   const { id } = use(params);
   const [activeStep, setActiveStep] = useState<number | null>(null);
   const [sideTab, setSideTab] = useState<string>("overview");
+  const [showDag, setShowDag] = useState(false);
 
   // Lifted task IDs — persist across tab/step switches
   const [importTaskId, setImportTaskId] = useState<string | null>(null);
@@ -463,6 +468,13 @@ export default function ProjectDetailPage({ params }: { params: Promise<{ id: st
     queryKey: ["sources", id],
     queryFn: () => imagesApi.listSources(id),
     enabled: !!project,
+  });
+
+  // Lineage DAG (P3)
+  const { data: lineageDag } = useQuery({
+    queryKey: ["lineage", id],
+    queryFn: () => lineageApi.getLineage(id),
+    enabled: !!project && showDag,
   });
 
   // AL status (core driver)
@@ -541,12 +553,45 @@ export default function ProjectDetailPage({ params }: { params: Promise<{ id: st
         </div>
 
         {/* AL Stepper — permanently visible */}
-        <div className="p-4 border border-border rounded-lg bg-card/50">
+        <div className="px-6 pt-5 pb-3 border border-border rounded-lg bg-card/50 relative overflow-visible">
           <ALStepper
             status={status}
             currentStep={currentStep}
             onStepClick={handleStepClick}
           />
+        </div>
+
+        {/* P3: Collapsible Lineage DAG */}
+        <div className="border border-border rounded-lg bg-card/50 overflow-hidden">
+          <button
+            onClick={() => setShowDag(!showDag)}
+            className="w-full flex items-center justify-between px-4 py-2.5 hover:bg-secondary/50 transition-colors"
+          >
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-mono font-bold text-[var(--color-neon-yellow)]">
+                数据谱系 DAG
+              </span>
+              {lineageDag && (
+                <span className="text-[9px] font-mono text-muted-foreground">
+                  {lineageDag.nodes.length} 节点 · {lineageDag.edges.length} 连接
+                </span>
+              )}
+            </div>
+            <span className="text-muted-foreground text-xs font-mono">
+              {showDag ? "▲ 收起" : "▼ 展开"}
+            </span>
+          </button>
+          {showDag && (
+            <div className="h-[500px] border-t border-border">
+              {lineageDag ? (
+                <LineageDagView dag={lineageDag} />
+              ) : (
+                <div className="flex items-center justify-center h-full text-muted-foreground font-mono text-sm animate-pulse">
+                  加载谱系数据...
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Main content area: StepPanel + SideTabs */}
@@ -586,9 +631,12 @@ export default function ProjectDetailPage({ params }: { params: Promise<{ id: st
                 { key: "overview", label: "概览" },
                 { key: "labels", label: "标签" },
                 { key: "dedup", label: "去重" },
+                { key: "health", label: "健康" },
                 { key: "models", label: "模型" },
+                { key: "templates", label: "模板" },
                 { key: "eval", label: "评估" },
-                { key: "history", label: "历史" },
+                { key: "compare", label: "对比" },
+                { key: "lineage", label: "谱系" },
               ].map((tab) => (
                 <button
                   key={tab.key}
@@ -632,58 +680,23 @@ export default function ProjectDetailPage({ params }: { params: Promise<{ id: st
                   setDedupMode={setDedupMode}
                 />
               )}
+              {sideTab === "health" && (
+                <DatasetHealthPanel projectId={id} datasets={datasets} />
+              )}
               {sideTab === "models" && (
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <h4 className="text-xs font-semibold text-muted-foreground">模型注册表</h4>
-                    <DiscoverModelsButton projectId={id} />
-                  </div>
-                  {models && models.length > 0 ? (
-                    <div className="space-y-1.5">
-                      {models.map((m) => (
-                        <div key={m.id} className="flex items-center justify-between p-2 rounded bg-secondary text-xs">
-                          <div className="flex items-center gap-2">
-                            <Badge variant="outline" className={`text-[10px] ${
-                              m.checkpoint_type === "best" ? "border-[var(--color-neon-green)]/30 text-[var(--color-neon-green)]" : "border-border"
-                            }`}>
-                              {m.checkpoint_type}
-                            </Badge>
-                          </div>
-                          <span className="font-mono text-muted-foreground truncate max-w-[120px]">
-                            {m.file_path.split("/").pop()}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
-                    <p className="text-xs text-muted-foreground text-center py-4">暂无模型</p>
-                  )}
-                </div>
+                <UnifiedModelPanel projectId={id} models={models} />
               )}
               {sideTab === "eval" && (
                 <SideEvalPanel projectId={id} experiments={experiments} models={models} />
               )}
-              {sideTab === "history" && (
-                <div className="space-y-3">
-                  <h4 className="text-xs font-semibold text-muted-foreground">训练历史</h4>
-                  {experiments && experiments.length > 0 ? (
-                    <div className="space-y-1.5">
-                      {experiments.map((exp) => (
-                        <div key={exp.id} className="flex items-center justify-between p-2 rounded bg-secondary text-xs">
-                          <span className="font-mono truncate max-w-[140px]">{exp.name}</span>
-                          <span className={`font-mono ${
-                            exp.status === "completed" ? "text-[var(--color-neon-green)]" :
-                            exp.status === "failed" ? "text-red-400" : "text-muted-foreground"
-                          }`}>
-                            {exp.status}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
-                    <p className="text-xs text-muted-foreground text-center py-4">暂无训练记录</p>
-                  )}
-                </div>
+              {sideTab === "templates" && (
+                <ConfigTemplatesPanel projectId={id} />
+              )}
+              {sideTab === "compare" && (
+                <ExperimentComparePanel projectId={id} />
+              )}
+              {sideTab === "lineage" && (
+                <LineagePanel projectId={id} />
               )}
             </div>
           </div>
@@ -1484,15 +1497,834 @@ function SideEvalPanel({
 
       {/* Model count summary */}
       <div className="flex items-center justify-between text-xs pt-2 border-t border-border">
-        <span className="text-muted-foreground">注册模型</span>
-        <span className="font-mono">{models?.filter((m) => m.is_registered).length ?? 0} 个</span>
+        <span className="text-muted-foreground">Best 检查点</span>
+        <span className="font-mono">{models?.filter((m) => m.checkpoint_type === "best").length ?? 0} 个</span>
       </div>
     </div>
   );
 }
 
 /* ============================================================
- * 8. DiscoverModelsButton - 发现模型按钮
+ * 7b. UnifiedModelPanel - 统一模型管理面板
+ * 合并原 ModelsPanel + ModelRegistryPanel，
+ * 包含生命周期统计条、sub-tab 切换、内嵌注册操作
+ * ============================================================ */
+function UnifiedModelPanel({
+  projectId,
+  models,
+}: {
+  projectId: string;
+  models: ModelCheckpointData[] | undefined;
+}) {
+  const queryClient = useQueryClient();
+  const [subView, setSubView] = useState<"checkpoints" | "registry">("checkpoints");
+  const [typeFilter, setTypeFilter] = useState<string>("all");
+
+  // --- 内嵌注册弹窗状态 ---
+  const [regOpen, setRegOpen] = useState(false);
+  const [regName, setRegName] = useState("");
+  const [regDesc, setRegDesc] = useState("");
+  const [regCkptId, setRegCkptId] = useState("");
+
+  // --- 数据 ---
+  const { data: registeredModels, isLoading: registryLoading } = useQuery({
+    queryKey: ["registry", projectId],
+    queryFn: () => lineageApi.listRegisteredModels(projectId),
+  });
+
+  const registerMutation = useMutation({
+    mutationFn: () => lineageApi.registerModelVersion(projectId, {
+      name: regName,
+      description: regDesc || undefined,
+      checkpoint_id: regCkptId,
+    }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["registry", projectId] });
+      queryClient.invalidateQueries({ queryKey: ["models", projectId] });
+      setRegOpen(false);
+      setRegName("");
+      setRegDesc("");
+      setRegCkptId("");
+    },
+  });
+
+  const promoteMutation = useMutation({
+    mutationFn: ({ modelId, versionId, stage }: { modelId: string; versionId: string; stage: string }) =>
+      lineageApi.promoteVersion(projectId, modelId, versionId, { stage }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["registry", projectId] });
+      queryClient.invalidateQueries({ queryKey: ["models", projectId] });
+    },
+  });
+
+  // --- 生命周期统计 ---
+  const lifecycleCounts = useMemo(() => {
+    if (!models) return { discovered: 0, registered: 0, champion: 0, total: 0 };
+    const discovered = models.filter((m) => m.lifecycle_stage === "discovered").length;
+    const registered = models.filter((m) => m.lifecycle_stage === "registered").length;
+    const champion = models.filter((m) => m.lifecycle_stage === "champion").length;
+    return { discovered, registered, champion, total: models.length };
+  }, [models]);
+
+  // --- 按实验分组（检查点视图） ---
+  const grouped = useMemo(() => {
+    if (!models) return [];
+    const filtered = typeFilter === "all" ? models : models.filter((m) => m.checkpoint_type === typeFilter);
+    const map = new Map<string, { expName: string; expStatus: string | null; dsName: string | null; items: ModelCheckpointData[] }>();
+    for (const m of filtered) {
+      const key = m.experiment_id;
+      if (!map.has(key)) {
+        map.set(key, {
+          expName: m.experiment_name || "Unknown Experiment",
+          expStatus: m.experiment_status,
+          dsName: m.dataset_name,
+          items: [],
+        });
+      }
+      map.get(key)!.items.push(m);
+    }
+    return Array.from(map.entries());
+  }, [models, typeFilter]);
+
+  // --- 建立 checkpoint_id → 上下文 的映射，给注册表视图用 ---
+  const ckptContextMap = useMemo(() => {
+    const map = new Map<string, { name: string | null; expName: string | null; dsName: string | null; type: string }>();
+    if (models) {
+      for (const m of models) {
+        map.set(m.id, { name: m.name, expName: m.experiment_name, dsName: m.dataset_name, type: m.checkpoint_type });
+      }
+    }
+    return map;
+  }, [models]);
+
+  // 点击检查点卡片上的「注册」按钮
+  const handleRegisterClick = (ckptId: string) => {
+    setRegCkptId(ckptId);
+    setRegName("");
+    setRegDesc("");
+    setRegOpen(true);
+  };
+
+  return (
+    <div className="space-y-3">
+      {/* ─── 标题 + 发现按钮 ─── */}
+      <div className="flex items-center justify-between">
+        <h4 className="text-xs font-semibold text-muted-foreground">模型管理</h4>
+        <DiscoverModelsButton projectId={projectId} />
+      </div>
+
+      {/* ─── 生命周期统计条 ─── */}
+      <div className="flex items-center gap-1 text-[10px] font-mono">
+        <span className="text-muted-foreground">discovered</span>
+        <span className="font-bold text-foreground">{lifecycleCounts.discovered}</span>
+        <span className="text-muted-foreground mx-0.5">&rarr;</span>
+        <span className="text-[var(--color-neon-cyan)]">registered</span>
+        <span className="font-bold text-foreground">{lifecycleCounts.registered}</span>
+        <span className="text-muted-foreground mx-0.5">&rarr;</span>
+        <span className="text-yellow-400">production</span>
+        <span className="font-bold text-foreground">{lifecycleCounts.champion}</span>
+      </div>
+
+      {/* ─── Sub-tab 切换 ─── */}
+      <div className="flex gap-1 border-b border-border pb-1.5">
+        {([
+          { key: "checkpoints" as const, label: "检查点" },
+          { key: "registry" as const, label: "注册表" },
+        ]).map((tab) => (
+          <button
+            key={tab.key}
+            onClick={() => setSubView(tab.key)}
+            className={`text-[10px] font-mono px-2 py-0.5 rounded-t transition-colors ${
+              subView === tab.key
+                ? "bg-[var(--color-neon-cyan)]/10 text-[var(--color-neon-cyan)] border border-[var(--color-neon-cyan)]/30 border-b-0"
+                : "text-muted-foreground hover:text-foreground border border-transparent"
+            }`}
+          >
+            {tab.label}
+            {tab.key === "registry" && registeredModels ? ` (${registeredModels.length})` : ""}
+          </button>
+        ))}
+      </div>
+
+      {/* ════════════════════════════════════════
+       *  Sub-view 1: 检查点视图
+       * ════════════════════════════════════════ */}
+      {subView === "checkpoints" && (
+        <div className="space-y-2">
+          {/* 类型过滤 */}
+          <div className="flex gap-1">
+            {["all", "best", "last"].map((t) => (
+              <button
+                key={t}
+                onClick={() => setTypeFilter(t)}
+                className={`text-[10px] font-mono px-2 py-0.5 rounded transition-colors ${
+                  typeFilter === t
+                    ? "bg-[var(--color-neon-cyan)]/10 text-[var(--color-neon-cyan)] border border-[var(--color-neon-cyan)]/30"
+                    : "text-muted-foreground hover:text-foreground border border-transparent"
+                }`}
+              >
+                {t === "all" ? "全部" : t}
+              </button>
+            ))}
+          </div>
+
+          {grouped.length > 0 ? (
+            <div className="space-y-2">
+              {grouped.map(([expId, group]) => (
+                <div key={expId} className="space-y-1">
+                  {/* 实验头 */}
+                  <div className="flex items-center gap-1.5 text-[10px]">
+                    <span className="font-mono font-bold text-foreground truncate max-w-[140px]" title={group.expName}>
+                      {group.expName}
+                    </span>
+                    {group.expStatus && (
+                      <Badge variant="outline" className={`text-[8px] px-1 py-0 ${
+                        group.expStatus === "completed" ? "border-[var(--color-neon-green)]/30 text-[var(--color-neon-green)]" :
+                        group.expStatus === "external" ? "border-purple-400/30 text-purple-400" :
+                        "border-border"
+                      }`}>
+                        {group.expStatus}
+                      </Badge>
+                    )}
+                    {group.dsName && (
+                      <span className="text-muted-foreground truncate max-w-[100px]" title={group.dsName}>
+                        &larr; {group.dsName}
+                      </span>
+                    )}
+                  </div>
+                  {/* Checkpoint 卡片 */}
+                  {group.items.map((m) => (
+                    <div key={m.id} className="p-2 rounded bg-secondary text-xs space-y-1 ml-2 border-l-2 border-border">
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-1.5">
+                          <Badge variant="outline" className={`text-[10px] ${
+                            m.checkpoint_type === "best" ? "border-[var(--color-neon-green)]/30 text-[var(--color-neon-green)]" : "border-border"
+                          }`}>
+                            {m.checkpoint_type}
+                          </Badge>
+                          {/* 生命周期状态 badge + 内嵌操作 */}
+                          {m.lifecycle_stage === "champion" && (
+                            <span className="text-[9px] text-yellow-400 font-mono font-bold">★ champion</span>
+                          )}
+                          {m.lifecycle_stage === "registered" && (
+                            <Badge variant="outline" className="text-[8px] px-1 py-0 border-[var(--color-neon-cyan)]/30 text-[var(--color-neon-cyan)]">
+                              registered
+                            </Badge>
+                          )}
+                        </div>
+                        {/* 操作按钮：仅 discovered 显示注册入口 */}
+                        {m.lifecycle_stage === "discovered" && (
+                          <button
+                            onClick={() => handleRegisterClick(m.id)}
+                            className="text-[9px] font-mono text-[var(--color-neon-cyan)] hover:underline whitespace-nowrap"
+                          >
+                            注册 &rarr;
+                          </button>
+                        )}
+                      </div>
+                      <div className="font-mono text-foreground truncate text-[10px]" title={m.name || m.file_path}>
+                        {m.name || m.file_path.split("/").pop()}
+                      </div>
+                      {m.metrics && (
+                        <div className="flex gap-2 text-muted-foreground text-[10px]">
+                          {(m.metrics as Record<string, number>).val_f1 != null && (
+                            <span>F1: {((m.metrics as Record<string, number>).val_f1 * 100).toFixed(1)}%</span>
+                          )}
+                          {(m.metrics as Record<string, number>).val_accuracy != null && (
+                            <span>Acc: {((m.metrics as Record<string, number>).val_accuracy * 100).toFixed(1)}%</span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="text-xs text-muted-foreground text-center py-4">暂无模型</p>
+          )}
+        </div>
+      )}
+
+      {/* ════════════════════════════════════════
+       *  Sub-view 2: 注册表视图
+       * ════════════════════════════════════════ */}
+      {subView === "registry" && (
+        <div className="space-y-2">
+          {registryLoading ? (
+            <p className="text-[10px] text-muted-foreground text-center py-4 font-mono animate-pulse">加载中...</p>
+          ) : registeredModels && registeredModels.length > 0 ? (
+            <div className="space-y-2">
+              {registeredModels.map((rm) => (
+                <div key={rm.id} className="p-2 rounded bg-secondary space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-mono font-bold text-foreground">{rm.name}</span>
+                    <span className="text-[9px] text-muted-foreground">{rm.versions.length} 版本</span>
+                  </div>
+                  {rm.description && (
+                    <p className="text-[10px] text-muted-foreground">{rm.description}</p>
+                  )}
+                  <div className="space-y-1">
+                    {rm.versions.map((v) => {
+                      const ctx = ckptContextMap.get(v.checkpoint_id);
+                      return (
+                        <div key={v.id} className="text-[10px] p-1.5 rounded bg-background/50 space-y-0.5">
+                          <div className="flex items-center justify-between">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-mono font-bold">v{v.version}</span>
+                              <Badge variant="outline" className={`text-[8px] px-1 py-0 ${
+                                v.stage === "production" ? "border-yellow-400/30 text-yellow-400" :
+                                v.stage === "archived" ? "border-muted-foreground/30 text-muted-foreground" :
+                                "border-[var(--color-neon-cyan)]/30 text-[var(--color-neon-cyan)]"
+                              }`}>
+                                {v.stage}
+                              </Badge>
+                              {rm.champion_version_id === v.id && (
+                                <span className="text-[8px] text-yellow-400 font-mono">★</span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1">
+                              {v.stage === "staging" && (
+                                <button
+                                  onClick={() => promoteMutation.mutate({ modelId: rm.id, versionId: v.id, stage: "production" })}
+                                  disabled={promoteMutation.isPending}
+                                  className="text-[8px] font-mono text-[var(--color-neon-green)] hover:underline"
+                                >
+                                  升级
+                                </button>
+                              )}
+                              {v.stage === "production" && rm.champion_version_id !== v.id && (
+                                <button
+                                  onClick={() => promoteMutation.mutate({ modelId: rm.id, versionId: v.id, stage: "archived" })}
+                                  disabled={promoteMutation.isPending}
+                                  className="text-[8px] font-mono text-muted-foreground hover:underline"
+                                >
+                                  归档
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          {/* 版本来源上下文 */}
+                          {ctx && (
+                            <div className="flex items-center gap-1.5 text-[9px] text-muted-foreground pl-0.5">
+                              {ctx.expName && <span title={ctx.expName}>实验: {ctx.expName}</span>}
+                              {ctx.dsName && <span>&middot; {ctx.dsName}</span>}
+                              {ctx.type && <span>&middot; {ctx.type}</span>}
+                            </div>
+                          )}
+                          {/* 版本指标 */}
+                          {v.metrics && (
+                            <div className="flex gap-2 text-[9px] text-muted-foreground pl-0.5">
+                              {(v.metrics as Record<string, number>).val_f1 != null && (
+                                <span>F1: {((v.metrics as Record<string, number>).val_f1 * 100).toFixed(1)}%</span>
+                              )}
+                              {(v.metrics as Record<string, number>).val_accuracy != null && (
+                                <span>Acc: {((v.metrics as Record<string, number>).val_accuracy * 100).toFixed(1)}%</span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="text-xs text-muted-foreground text-center py-4">
+              暂无注册模型 — 在检查点视图中点击「注册」开始
+            </p>
+          )}
+        </div>
+      )}
+
+      {/* ─── 内嵌注册弹窗（从检查点卡片触发） ─── */}
+      <Dialog open={regOpen} onOpenChange={setRegOpen}>
+        <DialogContent className="glass max-w-sm">
+          <DialogHeader>
+            <DialogTitle className="text-[var(--color-neon-cyan)] font-mono">注册模型版本</DialogTitle>
+            <DialogDescription>
+              将此 checkpoint 注册到模型注册表，分配名称和版本
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 py-2">
+            {/* 显示选中的 checkpoint 上下文 */}
+            {regCkptId && (() => {
+              const ctx = ckptContextMap.get(regCkptId);
+              return ctx ? (
+                <div className="p-2 rounded bg-secondary text-[10px] font-mono space-y-0.5">
+                  <div className="text-foreground truncate">{ctx.name || regCkptId}</div>
+                  <div className="flex items-center gap-2 text-muted-foreground">
+                    {ctx.expName && <span>实验: {ctx.expName}</span>}
+                    {ctx.dsName && <span>&middot; {ctx.dsName}</span>}
+                    <span>&middot; {ctx.type}</span>
+                  </div>
+                </div>
+              ) : null;
+            })()}
+            <div className="space-y-1">
+              <UILabel className="text-xs">模型名称</UILabel>
+              <Input
+                value={regName}
+                onChange={(e) => setRegName(e.target.value)}
+                placeholder="例: cat-dog-classifier"
+                className="font-mono text-sm"
+              />
+              <p className="text-[9px] text-muted-foreground">已有同名模型将自动递增版本号</p>
+            </div>
+            <div className="space-y-1">
+              <UILabel className="text-xs">描述 (可选)</UILabel>
+              <Input
+                value={regDesc}
+                onChange={(e) => setRegDesc(e.target.value)}
+                placeholder="模型用途简介"
+                className="text-sm"
+              />
+            </div>
+            {registerMutation.isError && (
+              <p className="text-destructive text-xs">注册失败: {(registerMutation.error as Error).message}</p>
+            )}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" size="sm" onClick={() => setRegOpen(false)}>取消</Button>
+            <Button
+              size="sm"
+              onClick={() => registerMutation.mutate()}
+              disabled={!regName.trim() || !regCkptId || registerMutation.isPending}
+              className="bg-[var(--color-neon-cyan)] text-black hover:bg-[var(--color-neon-cyan)]/80 font-mono"
+            >
+              {registerMutation.isPending ? "注册中..." : "注册"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
+
+/* ============================================================
+ * 9. LineagePanel - 谱系摘要 + 快照对比入口
+ * ============================================================ */
+function LineagePanel({ projectId }: { projectId: string }) {
+  const [subView, setSubView] = useState<"summary" | "snapshot-diff">("summary");
+
+  const { data: lineage, isLoading } = useQuery({
+    queryKey: ["lineage", projectId],
+    queryFn: () => lineageApi.getLineage(projectId),
+  });
+
+  const { data: datasets } = useQuery({
+    queryKey: ["datasets", projectId],
+    queryFn: () => trainingApi.listDatasets(projectId),
+  });
+
+  const [selectedDatasetId, setSelectedDatasetId] = useState<string>("");
+
+  const typeColors: Record<string, string> = {
+    dataset: "text-[var(--color-neon-cyan)]",
+    snapshot: "text-[var(--color-neon-yellow)]",
+    experiment: "text-[var(--color-neon-magenta)]",
+    checkpoint: "text-[var(--color-neon-green)]",
+    registered_model: "text-yellow-400",
+  };
+
+  const typeLabels: Record<string, string> = {
+    dataset: "数据集",
+    snapshot: "快照",
+    experiment: "实验",
+    checkpoint: "模型",
+    registered_model: "注册模型",
+  };
+
+  return (
+    <div className="space-y-3">
+      {/* Sub-view toggle */}
+      <div className="flex items-center bg-secondary rounded-md p-0.5 gap-0.5">
+        <button
+          onClick={() => setSubView("summary")}
+          className={`flex-1 px-2 py-1 rounded text-[10px] font-mono transition-all text-center ${
+            subView === "summary" ? "bg-background text-[var(--color-neon-yellow)] shadow-sm" : "text-muted-foreground"
+          }`}
+        >
+          谱系摘要
+        </button>
+        <button
+          onClick={() => setSubView("snapshot-diff")}
+          className={`flex-1 px-2 py-1 rounded text-[10px] font-mono transition-all text-center ${
+            subView === "snapshot-diff" ? "bg-background text-[var(--color-neon-yellow)] shadow-sm" : "text-muted-foreground"
+          }`}
+        >
+          快照对比
+        </button>
+      </div>
+
+      {subView === "summary" && (
+        <>
+          <p className="text-[9px] text-muted-foreground font-mono">
+            点击页面顶部「数据谱系 DAG ▼」展开交互式图
+          </p>
+
+          {isLoading ? (
+            <p className="text-[10px] text-muted-foreground text-center py-4 font-mono animate-pulse">加载谱系...</p>
+          ) : !lineage || lineage.nodes.length === 0 ? (
+            <p className="text-xs text-muted-foreground text-center py-4">暂无谱系数据</p>
+          ) : (
+            <>
+              {/* Summary stats */}
+              <div className="flex flex-wrap gap-1.5">
+                {(() => {
+                  const groups: Record<string, number> = {};
+                  for (const node of lineage.nodes) {
+                    groups[node.type] = (groups[node.type] ?? 0) + 1;
+                  }
+                  return Object.entries(groups).map(([type, count]) => (
+                    <span key={type} className={`text-[10px] font-mono px-1.5 py-0.5 rounded bg-secondary ${typeColors[type] || "text-foreground"}`}>
+                      {typeLabels[type] || type}: {count}
+                    </span>
+                  ));
+                })()}
+              </div>
+
+              {/* Compact topological list */}
+              <div className="space-y-1.5 max-h-[300px] overflow-y-auto">
+                {["dataset", "snapshot", "experiment", "checkpoint", "registered_model"].map((type) => {
+                  const nodes = lineage.nodes.filter((n) => n.type === type);
+                  if (nodes.length === 0) return null;
+                  return (
+                    <div key={type}>
+                      <p className={`text-[10px] font-semibold font-mono mb-0.5 ${typeColors[type]}`}>
+                        {typeLabels[type]} ({nodes.length})
+                      </p>
+                      <div className="space-y-0.5">
+                        {nodes.map((node) => {
+                          const inEdges = lineage.edges.filter((e) => e.target === node.id);
+                          return (
+                            <div key={node.id} className="p-1 rounded bg-secondary/60 text-[10px] font-mono">
+                              <span className={typeColors[type]}>{node.label}</span>
+                              {inEdges.length > 0 && (
+                                <span className="text-muted-foreground ml-1.5">
+                                  ← {inEdges.map((e) => {
+                                    const src = lineage.nodes.find((n) => n.id === e.source);
+                                    return src?.label || e.source.slice(0, 8);
+                                  }).join(", ")}
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </>
+      )}
+
+      {subView === "snapshot-diff" && (
+        <div className="space-y-3">
+          <div className="space-y-1">
+            <p className="text-[10px] font-mono text-muted-foreground">选择数据集</p>
+            <div className="space-y-1 max-h-[100px] overflow-y-auto">
+              {datasets?.map((ds) => (
+                <button
+                  key={ds.id}
+                  onClick={() => setSelectedDatasetId(ds.id)}
+                  className={`w-full text-left p-1.5 rounded text-[10px] font-mono transition-all ${
+                    selectedDatasetId === ds.id
+                      ? "bg-[var(--color-neon-yellow)]/10 border border-[var(--color-neon-yellow)]/30"
+                      : "bg-secondary hover:bg-secondary/80 border border-transparent"
+                  }`}
+                >
+                  {ds.name} ({ds.dataset_type})
+                </button>
+              ))}
+            </div>
+          </div>
+          {selectedDatasetId && (
+            <SnapshotDiffPanel projectId={projectId} datasetId={selectedDatasetId} />
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ============================================================
+ * 10. DatasetHealthPanel - 数据集健康检查面板
+ * ============================================================ */
+function DatasetHealthPanel({
+  projectId,
+  datasets,
+}: {
+  projectId: string;
+  datasets: DatasetData[] | undefined;
+}) {
+  const [selectedDsId, setSelectedDsId] = useState<string>("");
+
+  const { data: health, isLoading } = useQuery({
+    queryKey: ["dataset-health", projectId, selectedDsId],
+    queryFn: () => opsApi.datasetHealth(projectId, selectedDsId),
+    enabled: !!selectedDsId,
+  });
+
+  const scoreColor = (score: number) =>
+    score >= 80 ? "text-[var(--color-neon-green)]" :
+    score >= 50 ? "text-[var(--color-neon-yellow)]" :
+    "text-red-400";
+
+  return (
+    <div className="space-y-3">
+      <h4 className="text-xs font-semibold text-muted-foreground">数据集健康检查</h4>
+
+      <div className="space-y-1 max-h-[100px] overflow-y-auto">
+        {datasets?.map((ds) => (
+          <button
+            key={ds.id}
+            onClick={() => setSelectedDsId(ds.id)}
+            className={`w-full text-left p-1.5 rounded text-[10px] font-mono transition-all ${
+              selectedDsId === ds.id
+                ? "bg-[var(--color-neon-green)]/10 border border-[var(--color-neon-green)]/30"
+                : "bg-secondary hover:bg-secondary/80 border border-transparent"
+            }`}
+          >
+            {ds.name} ({ds.dataset_type}, {ds.image_count} 张)
+          </button>
+        ))}
+      </div>
+
+      {isLoading && (
+        <p className="text-[10px] text-muted-foreground text-center py-4 animate-pulse font-mono">检查中...</p>
+      )}
+
+      {health && (
+        <div className="space-y-3">
+          {/* Quality Score */}
+          <div className="text-center p-3 rounded-lg bg-secondary border border-border">
+            <p className={`text-3xl font-mono font-bold ${scoreColor(health.quality_score)}`}>
+              {health.quality_score}
+            </p>
+            <p className="text-[10px] text-muted-foreground">健康评分</p>
+          </div>
+
+          {/* Key metrics */}
+          <div className="grid grid-cols-2 gap-1.5">
+            <div className="p-2 rounded bg-secondary text-center">
+              <p className="text-sm font-mono text-[var(--color-neon-cyan)]">{health.labeled_count}</p>
+              <p className="text-[9px] text-muted-foreground">已标注</p>
+            </div>
+            <div className="p-2 rounded bg-secondary text-center">
+              <p className="text-sm font-mono text-[var(--color-neon-yellow)]">{health.unlabeled_count}</p>
+              <p className="text-[9px] text-muted-foreground">未标注</p>
+            </div>
+            <div className="p-2 rounded bg-secondary text-center">
+              <p className="text-sm font-mono">{(health.annotation_coverage * 100).toFixed(0)}%</p>
+              <p className="text-[9px] text-muted-foreground">覆盖率</p>
+            </div>
+            <div className="p-2 rounded bg-secondary text-center">
+              <p className="text-sm font-mono">{health.imbalance_ratio.toFixed(1)}:1</p>
+              <p className="text-[9px] text-muted-foreground">不平衡比</p>
+            </div>
+          </div>
+
+          {/* Class distribution */}
+          {Object.keys(health.class_distribution).length > 0 && (
+            <div className="space-y-1">
+              <p className="text-[10px] font-mono text-muted-foreground">类别分布</p>
+              {Object.entries(health.class_distribution).map(([cls, cnt]) => {
+                const pct = health.total_images > 0 ? (cnt / health.labeled_count) * 100 : 0;
+                return (
+                  <div key={cls} className="flex items-center gap-2 text-[10px] font-mono">
+                    <span className="w-16 truncate text-foreground">{cls}</span>
+                    <div className="flex-1 h-1.5 bg-secondary rounded-full overflow-hidden">
+                      <div className="h-full bg-[var(--color-neon-cyan)] rounded-full" style={{ width: `${pct}%` }} />
+                    </div>
+                    <span className="w-8 text-right text-muted-foreground">{cnt}</span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Issues */}
+          <div className="space-y-1">
+            {health.issues.map((issue, i) => (
+              <div
+                key={i}
+                className={`text-[10px] font-mono p-1.5 rounded ${
+                  issue.includes("良好") ? "bg-[var(--color-neon-green)]/10 text-[var(--color-neon-green)]" :
+                  issue.includes("严重") ? "bg-red-400/10 text-red-400" :
+                  "bg-[var(--color-neon-yellow)]/10 text-[var(--color-neon-yellow)]"
+                }`}
+              >
+                {issue}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ============================================================
+ * 11. ConfigTemplatesPanel - 配置模板管理面板
+ * ============================================================ */
+function ConfigTemplatesPanel({ projectId }: { projectId: string }) {
+  const queryClient = useQueryClient();
+  const [showCreate, setShowCreate] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [newDesc, setNewDesc] = useState("");
+
+  const { data: templates, isLoading } = useQuery({
+    queryKey: ["config-templates", projectId],
+    queryFn: () => opsApi.listTemplates(projectId),
+  });
+
+  const { data: experiments } = useQuery({
+    queryKey: ["experiments", projectId],
+    queryFn: () => trainingApi.listExperiments(projectId),
+  });
+
+  const fromExpMutation = useMutation({
+    mutationFn: ({ expId, name }: { expId: string; name: string }) =>
+      opsApi.createTemplateFromExperiment(projectId, expId, name),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["config-templates", projectId] });
+      setShowCreate(false);
+      setNewName("");
+    },
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: (id: string) => opsApi.deleteTemplate(projectId, id),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["config-templates", projectId] }),
+  });
+
+  const setDefaultMutation = useMutation({
+    mutationFn: (id: string) => opsApi.updateTemplate(projectId, id, { is_default: true }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["config-templates", projectId] }),
+  });
+
+  const completedExps = experiments?.filter((e) => e.status === "completed") ?? [];
+
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center justify-between">
+        <h4 className="text-xs font-semibold text-muted-foreground">配置模板</h4>
+        <Button
+          size="sm" variant="outline"
+          className="font-mono text-[10px] h-6 border-[var(--color-neon-cyan)]/30 text-[var(--color-neon-cyan)]"
+          onClick={() => setShowCreate(!showCreate)}
+        >
+          {showCreate ? "取消" : "+ 新建"}
+        </Button>
+      </div>
+
+      {/* Create from experiment */}
+      {showCreate && (
+        <div className="space-y-2 p-2 rounded bg-secondary border border-border">
+          <p className="text-[10px] font-mono text-muted-foreground">从已完成实验提取配置</p>
+          <Input
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
+            placeholder="模板名称"
+            className="text-xs font-mono h-7"
+          />
+          <div className="space-y-1 max-h-[120px] overflow-y-auto">
+            {completedExps.map((exp) => (
+              <button
+                key={exp.id}
+                onClick={() => {
+                  if (newName.trim()) {
+                    fromExpMutation.mutate({ expId: exp.id, name: newName });
+                  }
+                }}
+                disabled={!newName.trim() || fromExpMutation.isPending}
+                className="w-full text-left p-1.5 rounded text-[10px] font-mono bg-background/50 hover:bg-background transition-colors disabled:opacity-50"
+              >
+                <span className="text-foreground">{exp.name}</span>
+                <span className="text-muted-foreground ml-1">
+                  ({(exp.hydra_config as Record<string, Record<string, string>>)?.model?.backbone ?? "?"})
+                </span>
+              </button>
+            ))}
+          </div>
+          {fromExpMutation.isError && (
+            <p className="text-destructive text-[10px]">{(fromExpMutation.error as Error).message}</p>
+          )}
+        </div>
+      )}
+
+      {/* Template list */}
+      {isLoading ? (
+        <p className="text-[10px] text-muted-foreground text-center py-4 animate-pulse font-mono">加载中...</p>
+      ) : templates && templates.length > 0 ? (
+        <div className="space-y-1.5">
+          {templates.map((t) => (
+            <div key={t.id} className="p-2 rounded bg-secondary text-[10px] font-mono space-y-1 group">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-foreground font-bold">{t.name}</span>
+                  {t.is_default && (
+                    <Badge variant="outline" className="text-[8px] px-1 py-0 border-[var(--color-neon-green)]/30 text-[var(--color-neon-green)]">
+                      默认
+                    </Badge>
+                  )}
+                </div>
+                <div className="flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                  {!t.is_default && (
+                    <button
+                      onClick={() => setDefaultMutation.mutate(t.id)}
+                      className="text-[8px] text-[var(--color-neon-cyan)] hover:underline"
+                    >
+                      设为默认
+                    </button>
+                  )}
+                  <button
+                    onClick={() => {
+                      if (confirm(`删除模板「${t.name}」？`)) deleteMutation.mutate(t.id);
+                    }}
+                    className="text-[8px] text-muted-foreground hover:text-destructive"
+                  >
+                    删除
+                  </button>
+                </div>
+              </div>
+              {t.description && (
+                <p className="text-muted-foreground">{t.description}</p>
+              )}
+              {/* Show key config values */}
+              {(() => {
+                const model = t.config.model as Record<string, unknown> | undefined;
+                const training = t.config.training as Record<string, unknown> | undefined;
+                return (
+                  <div className="flex flex-wrap gap-1.5 text-muted-foreground">
+                    {model && <span>{String(model.backbone ?? "?")}</span>}
+                    {training && (
+                      <>
+                        <span>ep:{String(training.epochs ?? "?")}</span>
+                        <span>bs:{String(training.batch_size ?? "?")}</span>
+                      </>
+                    )}
+                  </div>
+                );
+              })()}
+            </div>
+          ))}
+        </div>
+      ) : (
+        <p className="text-xs text-muted-foreground text-center py-4">
+          暂无模板 — 训练完成后可提取配置为模板
+        </p>
+      )}
+    </div>
+  );
+}
+
+/* ============================================================
+ * 12. DiscoverModelsButton - 发现模型按钮
  * ============================================================ */
 function DiscoverModelsButton({ projectId }: { projectId: string }) {
   const [open, setOpen] = useState(false);

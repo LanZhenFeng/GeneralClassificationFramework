@@ -13,6 +13,9 @@ class AnnotationCreate(BaseModel):
     annotation_type: str = "manual"
     confidence: float | None = None
     is_ignored: bool = False
+    # P1: 来源追踪（前端传入）
+    source: str = "manual"  # manual | al_queue | batch | relabel | workbench
+    queue_item_id: UUID | None = None
 
 
 class AnnotationBatchCreate(BaseModel):
@@ -22,6 +25,8 @@ class AnnotationBatchCreate(BaseModel):
     label_id: UUID | None = None
     label_values: dict[str, int | float | bool] | None = None
     is_ignored: bool = False
+    # P1: 来源追踪
+    source: str = "batch"
 
 
 class AnnotationResponse(BaseModel):
@@ -33,6 +38,10 @@ class AnnotationResponse(BaseModel):
     confidence: float | None
     is_ignored: bool
     version: int
+    # P1: 来源追踪
+    source: str = "manual"
+    queue_item_id: UUID | None = None
+    al_iteration_id: UUID | None = None
     created_at: datetime
 
     model_config = {"from_attributes": True}
@@ -46,16 +55,9 @@ class AnnotationQueueResponse(BaseModel):
     status: str
     total_items: int
     completed_items: int
+    # P1: 队列溯源
+    model_id: UUID | None = None
+    strategy: str | None = None
     created_at: datetime
-
-    model_config = {"from_attributes": True}
-
-
-class QueueItemResponse(BaseModel):
-    id: UUID
-    queue_id: UUID
-    image_id: UUID
-    priority: float
-    status: str
 
     model_config = {"from_attributes": True}

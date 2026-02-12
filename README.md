@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.1.0-blue" alt="Version" />
+  <img src="https://img.shields.io/badge/version-0.2.0-blue" alt="Version" />
   <img src="https://img.shields.io/badge/python-3.11+-green" alt="Python" />
   <img src="https://img.shields.io/badge/node-18+-green" alt="Node.js" />
   <img src="https://img.shields.io/badge/license-MIT-yellow" alt="License" />
@@ -30,6 +30,8 @@ GCF is a full-stack framework that unifies the entire image classification lifec
 | **Annotation Workbench** | Three-column layout with model predictions, strategy context, annotation history |
 | **Training Pipeline** | PyTorch + Hydra config, MobileNet V2/V3, async via Celery |
 | **Evaluation Dashboard** | Per-class metrics, confusion matrix, experiment trend charts |
+| **Model Registry** | Checkpoint lifecycle, version promotion (staging/production/champion) |
+| **Data Lineage** | DAG visualization of datasets → snapshots → experiments → models |
 | **Dataset Versioning** | Auto-snapshot before each training run for reproducibility |
 
 ---
@@ -49,7 +51,7 @@ GCF is a full-stack framework that unifies the entire image classification lifec
                            │ Task Queue
 ┌──────────────────────────┴──────────────────────────────┐
 │              services/trainer (PyTorch)                   │
-│      Hydra Config · MobileNet · CLIP · ONNX Export       │
+│          Hydra Config · MobileNet · Mixed Precision       │
 └─────────────────────────────────────────────────────────┘
 ```
 
@@ -156,8 +158,7 @@ GeneralClassificationFramework/
 │       │   ├── components/         # React components
 │       │   │   ├── al/             # AL stepper, step panels
 │       │   │   └── ui/             # shadcn/ui components
-│       │   ├── lib/                # API client, utilities
-│       │   └── stores/             # Zustand state stores
+│       │   └── lib/                # API client, utilities
 │       └── package.json
 ├── services/
 │   ├── api/                        # FastAPI backend
@@ -176,8 +177,11 @@ GeneralClassificationFramework/
 │           ├── models/             # Model architectures
 │           ├── datasets/           # Data loading
 │           ├── trainer/            # Training loop
-│           ├── active_learning/    # AL strategies
-│           └── export/             # ONNX export
+│           ├── inference/          # Batch inference engine
+│           ├── loss/               # Loss functions
+│           ├── metrics/            # Metric computation
+│           ├── transforms/         # Data augmentation
+│           └── utils/              # Device detection, seeds
 ├── scripts/                        # Utility scripts
 ├── Makefile                        # Development commands
 ├── pyproject.toml                  # Python project metadata
@@ -218,9 +222,11 @@ services/trainer/src/configs/
 ├── scheduler/
 │   ├── cosine_annealing.yaml
 │   └── step_lr.yaml
-└── augmentation/
-    ├── standard.yaml
-    └── aggressive.yaml
+├── augmentation/
+│   ├── standard.yaml
+│   └── aggressive.yaml
+└── trainer/
+    └── default.yaml
 ```
 
 ---
@@ -275,7 +281,7 @@ FastAPI auto-generates interactive docs:
 | Layer | Technology |
 |-------|-----------|
 | Frontend | Next.js 16, React 19, TypeScript, Tailwind CSS v4, shadcn/ui |
-| State | TanStack Query, Zustand |
+| State | TanStack Query (server state) |
 | Backend | FastAPI, SQLAlchemy 2.0 (async), Pydantic v2 |
 | Database | PostgreSQL 15+ |
 | Migrations | Alembic |
@@ -297,9 +303,9 @@ FastAPI auto-generates interactive docs:
 
 ### Adding a New AL Strategy
 
-1. Implement in `services/api/app/services/active_learning_service.py`
+1. Implement strategy in `services/api/app/services/active_learning_service.py`
 2. Add queue type in `generate_refine_queues` or `generate_expansion_queues`
-3. Strategy is automatically shown in the workbench queue navigator
+3. Strategy is automatically surfaced in the workbench queue navigator
 
 ### Database Migrations
 
@@ -313,13 +319,15 @@ make db-upgrade
 
 ## Roadmap
 
+- [ ] Docker Compose deployment
 - [ ] Multi-GPU distributed training
+- [ ] ONNX model export pipeline
+- [ ] Real-time training metrics streaming (WebSocket)
 - [ ] Gesture controls (pinch-zoom, pan, rotate) in workbench
 - [ ] Reference sample display (CLIP nearest neighbors)
-- [ ] BADGE active learning strategy
 - [ ] Model ensembling for uncertainty estimation
-- [ ] Real-time training metrics streaming (WebSocket)
-- [ ] Docker Compose deployment
+- [ ] Authentication and multi-user support
+- [ ] Automated test suite
 
 ---
 
